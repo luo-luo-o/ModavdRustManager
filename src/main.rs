@@ -1,11 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod backend;
-use backend::{Cli, Instance};
+mod explorer;
+mod fluent;
+use backend::{Cli, ComponentRow, Instance, StorageReport};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
     Ui, Vec2, pos2, vec2,
 };
+use explorer::{ExplorerIndex, GalleryLayout, SortOrder};
+use fluent::{action, eyebrow, note, subline};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -14,18 +18,68 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INK: Color32 = Color32::from_rgb(24, 41, 42);
-const MUTED: Color32 = Color32::from_rgb(83, 104, 102);
-const SEA: Color32 = Color32::from_rgb(11, 103, 91);
-const NAV: Color32 = Color32::from_rgb(18, 46, 47);
-const ACTIVE: Color32 = Color32::from_rgb(37, 73, 72);
-const MINT: Color32 = Color32::from_rgb(127, 232, 192);
-const PAGE: Color32 = Color32::from_rgb(243, 247, 245);
-const LINE: Color32 = Color32::from_rgb(211, 223, 218);
-const PALE: Color32 = Color32::from_rgb(227, 243, 235);
-const AMBER: Color32 = Color32::from_rgb(142, 84, 18);
-const RED: Color32 = Color32::from_rgb(165, 57, 48);
-
+const CORAL: Color32 = Color32::from_rgb(240, 112, 96);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+#[derive(Clone, Copy)]
+struct Palette {
+    chrome: Color32,
+    canvas: Color32,
+    surface: Color32,
+    hover: Color32,
+    selected: Color32,
+    line: Color32,
+    ink: Color32,
+    muted: Color32,
+    accent: Color32,
+    running: Color32,
+    amber: Color32,
+    danger: Color32,
+}
+impl Palette {
+    fn new(dark: bool) -> Self {
+        let g = Color32::from_gray;
+        if dark {
+            Self {
+                chrome: g(31),
+                canvas: g(37),
+                surface: g(43),
+                hover: g(52),
+                selected: g(58),
+                line: g(66),
+                ink: g(242),
+                muted: g(174),
+                accent: Color32::from_rgb(245, 138, 123),
+                running: Color32::from_rgb(113, 205, 146),
+                amber: Color32::from_rgb(241, 189, 115),
+                danger: Color32::from_rgb(255, 150, 143),
+            }
+        } else {
+            Self {
+                chrome: g(243),
+                canvas: g(249),
+                surface: Color32::WHITE,
+                hover: g(239),
+                selected: g(232),
+                line: g(222),
+                ink: g(27),
+                muted: g(96),
+                accent: Color32::from_rgb(178, 64, 46),
+                running: Color32::from_rgb(19, 123, 65),
+                amber: Color32::from_rgb(151, 87, 21),
+                danger: Color32::from_rgb(163, 38, 34),
+            }
+        }
+    }
+    fn ui(ui: &Ui) -> Self {
+        Self::new(ui.visuals().dark_mode)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lang {
     En,
@@ -49,6 +103,7 @@ struct Row {
     cpu: Option<u32>,
     memory_mb: Option<u32>,
     fps: Option<u32>,
+    resolution: Option<String>,
 }
 impl From<Instance> for Row {
     fn from(x: Instance) -> Self {
@@ -63,6 +118,7 @@ impl From<Instance> for Row {
             cpu: x.cpu,
             memory_mb: x.memory_mb,
             fps: x.fps,
+            resolution: x.resolution,
         }
     }
 }
@@ -85,12 +141,6 @@ impl Row {
             _ => State::Unknown,
         }
     }
-    fn matches(&self, search: &str) -> bool {
-        let search = search.trim().to_lowercase();
-        self.id.contains(&search)
-            || self.name.to_lowercase().contains(&search)
-            || self.engine.to_lowercase().contains(&search)
-    }
 }
 impl State {
     fn label(self, l: Lang) -> &'static str {
@@ -101,16 +151,17 @@ impl State {
             Self::Unknown => l.t("Unknown", "状态未定"),
         }
     }
-    fn color(self) -> Color32 {
+    fn color(self, p: Palette) -> Color32 {
         match self {
-            Self::Offline => MUTED,
-            Self::Online => SEA,
-            Self::Busy => AMBER,
-            Self::Unknown => RED,
+            Self::Offline => p.muted,
+            Self::Online => p.running,
+            Self::Busy => p.amber,
+            Self::Unknown => p.danger,
         }
     }
 }
-fn demo_rows() -> Vec<Row> {
+#[cfg(test)]
+fn test_rows() -> Vec<Row> {
     [
         ("0", "Daily driver", "next", "online", Some(true), ""),
         ("1", "Release candidate", "next", "offline", Some(false), ""),
@@ -136,6 +187,7 @@ fn demo_rows() -> Vec<Row> {
         cpu: Some(4),
         memory_mb: Some(4096),
         fps: Some(60),
+        resolution: Some("1920 × 1080".to_owned()),
     })
     .collect()
 }
@@ -167,7 +219,6 @@ impl Op {
 }
 #[derive(Default)]
 struct Options {
-    demo: bool,
     path: Option<PathBuf>,
     executable: Option<PathBuf>,
     lang: Option<Lang>,
@@ -177,7 +228,6 @@ fn args() -> Result<Options, String> {
     let mut it = std::env::args_os().skip(1);
     while let Some(raw) = it.next() {
         match raw.to_str() {
-            Some("--demo") => o.demo = true,
             Some("--root") => {
                 o.path = Some(
                     it.next()
@@ -204,34 +254,15 @@ fn args() -> Result<Options, String> {
                 )
             }
             Some("--help" | "-h") => {
-                println!(
-                    "ModAVD Rust Manager [--root DIRECTORY] [--cli FILE] [--lang en|zh] [--demo]\n--demo is strictly read-only and never invokes ModAVD."
-                );
+                println!("ModAVD Rust Manager [--root DIRECTORY] [--cli FILE] [--lang en|zh]");
                 std::process::exit(0)
             }
             _ => return Err(format!("Unrecognized option: {}", raw.to_string_lossy())),
         }
     }
-    if o.demo && (o.path.is_some() || o.executable.is_some()) {
-        return Err("--demo cannot be combined with a live CLI/root".into());
-    }
     Ok(o)
 }
 fn configure(ctx: &egui::Context) -> bool {
-    let mut style = egui::Style {
-        visuals: egui::Visuals::light(),
-        ..Default::default()
-    };
-    style.visuals.override_text_color = Some(INK);
-    style.visuals.panel_fill = PAGE;
-    style.visuals.window_fill = Color32::WHITE;
-    style.visuals.selection.bg_fill = Color32::from_rgb(178, 225, 211);
-    style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    style.spacing.button_padding = vec2(11., 7.);
-    style.spacing.item_spacing = vec2(8., 8.);
-    ctx.set_style(style);
     let windows = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:/Windows"));
@@ -300,6 +331,8 @@ impl Mutation {
 enum Event {
     Connected(Result<(Cli, String, RowsResult), String>),
     Diagnosed(Result<String, String>),
+    Components(Result<Vec<ComponentRow>, String>),
+    Storage(Result<StorageReport, String>),
     Refreshed(RowsResult),
     Mutated(Result<String, String>, RowsResult),
     Picked(Option<PathBuf>),
@@ -307,7 +340,31 @@ enum Event {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Instances,
+    Components,
+    Storage,
     Activity,
+    Diagnostics,
+    Settings,
+}
+impl View {
+    const ALL: [Self; 6] = [
+        Self::Instances,
+        Self::Components,
+        Self::Storage,
+        Self::Activity,
+        Self::Diagnostics,
+        Self::Settings,
+    ];
+    fn labels(self, l: Lang) -> &'static str {
+        match self {
+            Self::Instances => l.t("Emulators", "模拟器"),
+            Self::Components => l.t("Engine components", "引擎组件"),
+            Self::Storage => l.t("Storage space", "存储空间"),
+            Self::Activity => l.t("Task center", "任务中心"),
+            Self::Diagnostics => l.t("Diagnostics & logs", "诊断与日志"),
+            Self::Settings => l.t("Settings", "设置"),
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -343,8 +400,6 @@ struct Entry {
 struct App {
     lang: Lang,
     cjk: bool,
-    forced_demo: bool,
-    demo: bool,
     cli: Option<Cli>,
     rows: Vec<Row>,
     selected: Option<String>,
@@ -360,6 +415,19 @@ struct App {
     stale: bool,
     error: Option<String>,
     open_connection: bool,
+    index: ExplorerIndex,
+    sort: SortOrder,
+    gallery: bool,
+    inspector: bool,
+    gallery_inspector: bool,
+    rail_expanded: bool,
+    rail_overlay: bool,
+    detail_overlay: bool,
+    theme: ThemeChoice,
+    previous_dark: Option<bool>,
+    diagnostics: Option<Result<String, String>>,
+    components: Option<Result<Vec<ComponentRow>, String>>,
+    storage: Option<Result<StorageReport, String>>,
     path_input: String,
     picking: bool,
     dialog: Option<Dialog>,
@@ -372,6 +440,11 @@ struct App {
 }
 impl App {
     fn new(ctx: &egui::Context, o: Options) -> Self {
+        let mut app = Self::unconnected(ctx, &o);
+        app.connect(ctx, o.path, o.executable);
+        app
+    }
+    fn unconnected(ctx: &egui::Context, o: &Options) -> Self {
         let cjk = configure(ctx);
         let lang = if cjk {
             o.lang
@@ -380,13 +453,9 @@ impl App {
             Lang::En
         };
         let (tx, rx) = mpsc::channel();
-        let p = o.path;
-        let exe = o.executable;
-        let mut a = Self {
+        Self {
             lang,
             cjk,
-            forced_demo: o.demo,
-            demo: o.demo,
             cli: None,
             rows: vec![],
             selected: None,
@@ -402,8 +471,23 @@ impl App {
             stale: false,
             error: None,
             open_connection: false,
-            path_input: p
+            index: ExplorerIndex::default(),
+            sort: SortOrder::default(),
+            gallery: false,
+            inspector: true,
+            gallery_inspector: false,
+            rail_expanded: true,
+            rail_overlay: false,
+            detail_overlay: false,
+            theme: ThemeChoice::System,
+            previous_dark: None,
+            diagnostics: None,
+            components: None,
+            storage: None,
+            path_input: o
+                .path
                 .as_ref()
+                .or(o.executable.as_ref())
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             picking: false,
@@ -414,13 +498,7 @@ impl App {
             close_blocked: false,
             started: Instant::now(),
             op_status: None,
-        };
-        if o.demo {
-            a.load_demo();
-        } else {
-            a.connect(ctx, p, exe);
         }
-        a
     }
     fn log(&mut self, s: impl Into<String>, err: bool) {
         self.seq += 1;
@@ -438,20 +516,10 @@ impl App {
         });
         self.logs.truncate(150);
     }
-    fn load_demo(&mut self) {
-        self.demo = true;
-        self.set_rows(demo_rows());
-        self.log(
-            self.lang.t(
-                "Read-only sample inventory loaded. No ModAVD commands are executed.",
-                "已加载只读示例。此模式不会执行 ModAVD 命令。",
-            ),
-            false,
-        );
-    }
     fn set_rows(&mut self, mut rows: Vec<Row>) {
         rows.sort_by_key(|r| r.id.parse::<u64>().unwrap_or(u64::MAX));
         self.rows = rows;
+        self.index.invalidate();
         if !self
             .rows
             .iter()
@@ -482,14 +550,17 @@ impl App {
         });
     }
     fn connect(&mut self, ctx: &egui::Context, path: Option<PathBuf>, executable: Option<PathBuf>) {
-        if self.forced_demo || self.job.is_some() {
+        if self.job.is_some() {
             return;
         }
         let label = self.lang.t("Connecting", "正在连接");
         self.cli = None;
         self.rows.clear();
+        self.index.invalidate();
+        self.diagnostics = None;
+        self.components = None;
+        self.storage = None;
         self.selected = None;
-        self.demo = false;
         self.error = None;
         self.stale = true;
         self.auto_refresh = false;
@@ -507,7 +578,7 @@ impl App {
         });
     }
     fn refresh(&mut self, ctx: &egui::Context) {
-        if self.job.is_some() || self.demo {
+        if self.job.is_some() {
             return;
         }
         if let Some(c) = self.cli.clone() {
@@ -541,7 +612,7 @@ impl App {
         });
     }
     fn can_write(&self) -> bool {
-        self.cli.is_some() && !self.demo && !self.forced_demo && !self.stale && self.job.is_none()
+        self.cli.is_some() && !self.stale && self.job.is_none()
     }
     fn fault(&mut self, reason: String) {
         self.error = Some(reason.clone());
@@ -565,11 +636,24 @@ impl App {
             match e {
                 Event::Diagnosed(result) => {
                     self.job = None;
-                    self.view = View::Activity;
-                    match result {
-                        Ok(s) => self.log(s, false),
-                        Err(e) => self.fault(e),
+                    if let Err(e) = &result {
+                        self.log(e.clone(), true);
                     }
+                    self.diagnostics = Some(result);
+                }
+                Event::Components(result) => {
+                    self.job = None;
+                    if let Err(e) = &result {
+                        self.log(e.clone(), true);
+                    }
+                    self.components = Some(result);
+                }
+                Event::Storage(result) => {
+                    self.job = None;
+                    if let Err(e) = &result {
+                        self.log(e.clone(), true);
+                    }
+                    self.storage = Some(result);
                 }
                 Event::Picked(p) => {
                     self.picking = false;
@@ -581,7 +665,6 @@ impl App {
                     self.job = None;
                     match result {
                         Ok((cli, version, rows)) => {
-                            self.demo = false;
                             self.error = None;
                             self.log(
                                 format!(
@@ -603,7 +686,6 @@ impl App {
                         }
                         Err(e) => {
                             self.cli = None;
-                            self.load_demo();
                             self.fault(e);
                         }
                     }
@@ -655,14 +737,6 @@ impl App {
             }
         }
     }
-    fn visible(&self, row: &Row) -> bool {
-        row.matches(&self.search)
-            && match self.filter {
-                Filter::All => true,
-                Filter::Online => row.state() == State::Online,
-                Filter::Offline => row.state() == State::Offline,
-            }
-    }
     fn pick_op(&mut self, op: Op, target: Option<Row>) {
         if !self.can_write() {
             return;
@@ -674,582 +748,8 @@ impl App {
         self.dialog = Some(Dialog { op, target, input });
     }
 }
-fn panel() -> Frame {
-    Frame::new()
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(12)
-        .inner_margin(16)
-}
-fn note(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(MUTED));
-}
-fn eyebrow(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.).strong().color(SEA));
-}
-fn action(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> egui::Response {
-    let fill = if primary { SEA } else { Color32::WHITE };
-    let fg = if primary { Color32::WHITE } else { INK };
-    ui.add_enabled(
-        enabled,
-        Button::new(RichText::new(text).color(fg).strong())
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, if primary { SEA } else { LINE }))
-            .corner_radius(7),
-    )
-}
-fn brand(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(38., 40.), Sense::hover());
-    let p = ui.painter();
-    let x = rect.left();
-    let y = rect.top() + 1.;
-    for (dy, c) in [
-        (16., Color32::from_rgb(45, 131, 112)),
-        (9., Color32::from_rgb(87, 197, 159)),
-        (2., MINT),
-    ] {
-        let pts = vec![
-            pos2(x + 1., y + dy + 8.),
-            pos2(x + 18., y + dy),
-            pos2(x + 35., y + dy + 8.),
-            pos2(x + 18., y + dy + 16.),
-        ];
-        p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
-    }
-}
-fn nav_item(ui: &mut Ui, num: &str, label: &str, active: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
-    });
-    let p = ui.painter();
-    if active || resp.hovered() || resp.has_focus() {
-        p.rect_filled(rect, 7, ACTIVE);
-    }
-    if active {
-        p.rect_filled(
-            egui::Rect::from_min_size(rect.left_center() + vec2(0., -8.), vec2(3., 16.)),
-            2,
-            MINT,
-        );
-    }
-    p.text(
-        rect.left_center() + vec2(13., 0.),
-        Align2::LEFT_CENTER,
-        num,
-        FontId::monospace(11.),
-        if active { MINT } else { Color32::LIGHT_GRAY },
-    );
-    p.text(
-        rect.left_center() + vec2(42., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(15.),
-        Color32::WHITE,
-    );
-    resp.clicked()
-}
-fn circle_indicator(ui: &mut Ui, color: Color32) {
-    let (r, _) = ui.allocate_exact_size(vec2(8., 14.), Sense::hover());
-    ui.painter().circle_filled(r.center(), 3.5, color);
-}
-fn kpi(ui: &mut Ui, n: usize, label: &str, accent: Color32) {
-    Frame::new()
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(14, 9))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                circle_indicator(ui, accent);
-                note(ui, label);
-            });
-            ui.label(RichText::new(n.to_string()).strong().color(INK).size(26.));
-        });
-}
-fn status_pill(ui: &mut Ui, s: State, l: Lang) {
-    Frame::new()
-        .fill(match s {
-            State::Online => PALE,
-            State::Offline => PAGE,
-            State::Busy => Color32::from_rgb(255, 241, 208),
-            State::Unknown => Color32::from_rgb(250, 231, 228),
-        })
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(s.label(l))
-                    .size(12.)
-                    .strong()
-                    .color(s.color()),
-            );
-        });
-}
-fn subline(ui: &mut Ui, title: &str, value: &str) {
-    ui.horizontal_wrapped(|ui| {
-        note(ui, title);
-        ui.label(RichText::new(value).strong().color(INK));
-    });
-}
-fn filter_button(ui: &mut Ui, txt: &str, on: bool) -> bool {
-    ui.add(
-        Button::new(
-            RichText::new(txt)
-                .size(12.)
-                .color(if on { SEA } else { MUTED }),
-        )
-        .fill(if on { PALE } else { Color32::TRANSPARENT })
-        .stroke(Stroke::NONE)
-        .corner_radius(6),
-    )
-    .clicked()
-}
+// FLUENT_LAYOUT
 impl App {
-    fn rail(&mut self, ctx: &egui::Context) {
-        let l = self.lang;
-        egui::SidePanel::left("rail")
-            .exact_width(184.)
-            .resizable(false)
-            .frame(
-                Frame::new()
-                    .fill(NAV)
-                    .inner_margin(Margin::symmetric(15, 21)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    brand(ui);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        ui.label(
-                            RichText::new("ModAVD")
-                                .size(23.)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new("RUST MANAGER")
-                                .size(10.)
-                                .monospace()
-                                .color(MINT),
-                        );
-                    });
-                });
-                ui.add_space(38.);
-                ui.label(
-                    RichText::new(l.t("WORKSPACE", "工作区"))
-                        .size(11.)
-                        .color(MINT)
-                        .strong(),
-                );
-                if nav_item(
-                    ui,
-                    "01",
-                    l.t("Instances", "实例管理"),
-                    self.view == View::Instances,
-                ) {
-                    self.view = View::Instances
-                }
-                if nav_item(
-                    ui,
-                    "02",
-                    l.t("Activity", "操作记录"),
-                    self.view == View::Activity,
-                ) {
-                    self.view = View::Activity
-                }
-                ui.add_space(17.);
-                let bottom = ui.available_height();
-                ui.add_space((bottom - 190.).max(4.));
-                ui.label(
-                    RichText::new(l.t("CONNECTION", "连接"))
-                        .size(11.)
-                        .strong()
-                        .color(MINT),
-                );
-                ui.horizontal(|ui| {
-                    circle_indicator(
-                        ui,
-                        if self.cli.is_some() {
-                            MINT
-                        } else {
-                            Color32::from_rgb(242, 181, 104)
-                        },
-                    );
-                    ui.label(
-                        RichText::new(if self.demo {
-                            l.t("Read-only demo", "只读演示")
-                        } else if self.cli.is_some() {
-                            l.t("Local CLI", "本地 CLI")
-                        } else {
-                            l.t("Not connected", "未连接")
-                        })
-                        .size(14.)
-                        .strong()
-                        .color(Color32::WHITE),
-                    );
-                });
-                if ui
-                    .add_enabled(
-                        !self.forced_demo && self.job.is_none(),
-                        Button::new(
-                            RichText::new(l.t("Connect installation", "连接安装目录"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(ACTIVE)
-                        .corner_radius(6),
-                    )
-                    .clicked()
-                {
-                    self.open_connection = true
-                }
-                if ui
-                    .add_enabled(
-                        self.cli.is_some() && self.job.is_none() && !self.demo,
-                        Button::new(
-                            RichText::new(l.t("Run diagnostics", "运行诊断")).color(Color32::WHITE),
-                        )
-                        .fill(ACTIVE)
-                        .corner_radius(6),
-                    )
-                    .clicked()
-                {
-                    if let Some(c) = self.cli.clone() {
-                        self.launch(
-                            ctx,
-                            l.t("Checking installation", "正在检查安装环境"),
-                            move || Event::Diagnosed(c.diagnose()),
-                        );
-                    }
-                }
-                ui.add_space(5.);
-                if ui
-                    .add_enabled(
-                        self.cjk,
-                        Button::new(
-                            RichText::new(if self.cjk {
-                                l.t("English / 中文", "中文 / English")
-                            } else {
-                                "English"
-                            })
-                            .size(12.)
-                            .color(Color32::LIGHT_GRAY),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-                {
-                    self.lang = if self.lang == Lang::Zh {
-                        Lang::En
-                    } else {
-                        Lang::Zh
-                    }
-                }
-                ui.label(
-                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                        .monospace()
-                        .size(11.)
-                        .color(Color32::LIGHT_GRAY),
-                );
-            });
-    }
-    fn banner(&mut self, ui: &mut Ui) {
-        let l = self.lang;
-        if self.demo {
-            Frame::new()
-                .fill(PALE)
-                .corner_radius(7)
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(l.t("DEMO", "演示"))
-                                .monospace()
-                                .color(SEA)
-                                .strong(),
-                        );
-                        ui.label(l.t(
-                            "Sample data only. No emulator or command is running.",
-                            "仅展示示例数据，不会调用模拟器或执行命令。",
-                        ));
-                    });
-                });
-        }
-        if let Some(msg) = self.error.as_ref() {
-            let line = msg.lines().next().unwrap_or("");
-            let preview: String = line.chars().take(160).collect();
-            Frame::new()
-                .fill(Color32::from_rgb(252, 237, 228))
-                .corner_radius(7)
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&preview).color(RED));
-                        if ui.link(l.t("Details", "查看记录")).clicked() {
-                            self.view = View::Activity
-                        }
-                    });
-                });
-        } else if let Some(s) = self.op_status.as_deref() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(l.t("Done", "已完成")).color(SEA).strong());
-                note(ui, s);
-            });
-        }
-    }
-    fn instances(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let l = self.lang;
-        eyebrow(ui, "WORKSPACE    /    01");
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(
-                RichText::new(l.t("Instance library", "实例管理"))
-                    .size(31.)
-                    .strong(),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action(
-                    ui,
-                    l.t("+  New instance", "+  新建实例"),
-                    self.can_write(),
-                    true,
-                )
-                .clicked()
-                {
-                    self.pick_op(Op::Create, None)
-                }
-            });
-        });
-        note(
-            ui,
-            l.t(
-                "Manage Android environments in your local ModAVD installation.",
-                "在一个工作区中管理本地 ModAVD 的 Android 实例。",
-            ),
-        );
-        self.banner(ui);
-        ui.add_space(2.);
-        ui.columns(3, |c| {
-            kpi(
-                &mut c[0],
-                self.rows.len(),
-                l.t("Total instances", "全部实例"),
-                INK,
-            );
-            kpi(
-                &mut c[1],
-                self.rows
-                    .iter()
-                    .filter(|r| r.state() == State::Online)
-                    .count(),
-                l.t("Online", "运行中"),
-                SEA,
-            );
-            kpi(
-                &mut c[2],
-                self.rows
-                    .iter()
-                    .filter(|r| r.state() == State::Offline)
-                    .count(),
-                l.t("Offline", "已关机"),
-                Color32::from_rgb(156, 150, 102),
-            );
-        });
-        ui.add_space(4.);
-        self.table(ui, ctx);
-        if let Some(row) = self
-            .rows
-            .iter()
-            .find(|r| Some(&r.id) == self.selected.as_ref() && self.visible(r))
-            .cloned()
-        {
-            ui.add_space(2.);
-            self.detail(ui, row);
-        }
-    }
-    fn table(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let l = self.lang;
-        panel().show(ui,|ui|{ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui|{
-                ui.label(RichText::new(l.t("Inventory","实例列表")).size(19.).strong());
-                ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(150.).hint_text(l.t("Search name, ID, engine","搜索名称、编号、引擎")));
-                if !self.search.is_empty()&&ui.small_button(l.t("Clear","清空")).clicked(){self.search.clear();}
-                if action(ui,l.t("Refresh","刷新"),self.cli.is_some()&&self.job.is_none(),false).clicked(){self.refresh(ctx);}
-                ui.add_enabled(self.cli.is_some(),egui::Checkbox::new(&mut self.auto_refresh,l.t("Auto (15s)","自动刷新（15 秒）")));
-            });
-            ui.horizontal(|ui|{for (f,label) in [(Filter::All,l.t("All","全部")),(Filter::Online,l.t("Online","运行中")),(Filter::Offline,l.t("Offline","已关机"))] { if filter_button(ui,label,self.filter==f){self.filter=f;}}});
-            let ids:Vec<usize>=self.rows.iter().enumerate().filter_map(|(i,r)|self.visible(r).then_some(i)).collect();
-            if !ids.iter().any(|&i|Some(&self.rows[i].id)==self.selected.as_ref()){self.selected=ids.first().map(|&i|self.rows[i].id.clone());}
-            if ids.is_empty(){ui.add_space(12.);note(ui,if self.rows.is_empty(){l.t("No instances here yet. Connect an installation or create your first instance.","列表为空。请连接安装目录，或创建第一个实例。")}else{l.t("No matching instances. Try another name or clear the filters.","没有匹配的实例。试试其他名称或清除筛选。")});ui.add_space(8.);}
-            else {
-                let width=ui.available_width();let cap=if ctx.content_rect().height()>760.{252.}else{177.};
-                egui::ScrollArea::vertical().id_salt("inventory-rows").max_height(cap).auto_shrink([false,true]).show(ui,|ui|{
-                    for i in ids {let r=&self.rows[i];let s=r.state();let sel=self.selected.as_ref()==Some(&r.id);
-                        let (rect,res)=ui.allocate_exact_size(vec2(ui.available_width().min(width),38.),Sense::click());
-                        res.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel,true,sel,&r.name));
-                        let p=ui.painter();if sel{p.rect_filled(rect,6,PALE);}else if res.hovered()||res.has_focus(){p.rect_filled(rect,6,PAGE);}
-                        let y=rect.center().y;let x=rect.left();let right=rect.right()-11.;
-                        p.text(pos2(x+10.,y),Align2::LEFT_CENTER,format!("#{}",r.id),FontId::monospace(13.),MUTED);
-                        let wide=rect.width()>445.;let name_end=if wide{right-197.}else{right-80.};
-                        let name_rect=egui::Rect::from_min_max(pos2(x+59.,rect.top()),pos2(name_end.max(x+60.),rect.bottom()));
-                        p.with_clip_rect(name_rect.intersect(ui.clip_rect())).text(pos2(x+60.,y),Align2::LEFT_CENTER,&r.name,FontId::proportional(15.),INK);
-                        if wide{p.text(pos2(right-187.,y),Align2::LEFT_CENTER,&r.engine,FontId::monospace(12.),MUTED);}
-                        p.circle_filled(pos2(right-70.,y),3.,s.color());p.text(pos2(right-58.,y),Align2::LEFT_CENTER,s.label(l),FontId::proportional(13.),s.color());
-                        if res.on_hover_text(&r.name).clicked(){self.selected=Some(r.id.clone());}
-                    }
-                });
-            }
-        });
-    }
-    fn detail(&mut self, ui: &mut Ui, row: Row) {
-        let l = self.lang;
-        let s = row.state();
-        panel().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            eyebrow(
-                ui,
-                l.t("INSPECTOR  /  SELECTED INSTANCE", "详情  /  当前实例"),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&row.name).size(22.).strong());
-                status_pill(ui, s, l);
-            });
-            ui.horizontal_wrapped(|ui| {
-                subline(ui, l.t("Index", "编号"), &format!("#{}", row.id));
-                ui.separator();
-                subline(ui, l.t("Engine", "引擎"), &row.engine);
-                ui.separator();
-                subline(
-                    ui,
-                    l.t("Android ready", "系统就绪"),
-                    match row.booted {
-                        Some(true) => l.t("Yes", "是"),
-                        Some(false) => l.t("No", "否"),
-                        None => l.t("Unknown", "未知"),
-                    },
-                );
-                if let Some(cpu) = row.cpu {
-                    ui.separator();
-                    subline(ui, "CPU", &cpu.to_string());
-                }
-                if let Some(mem) = row.memory_mb {
-                    ui.separator();
-                    subline(ui, l.t("Memory", "内存"), &format!("{mem} MB"));
-                }
-                if let Some(fps) = row.fps {
-                    ui.separator();
-                    subline(ui, "FPS", &fps.to_string());
-                }
-                if !row.busy.is_empty() {
-                    ui.separator();
-                    subline(ui, l.t("Busy", "忙碌"), &row.busy);
-                }
-                if s == State::Unknown {
-                    ui.separator();
-                    subline(ui, l.t("CLI status", "CLI 状态"), &row.status);
-                }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if action(
-                    ui,
-                    Op::Start.label(l),
-                    self.can_write() && Op::Start.allowed(s),
-                    true,
-                )
-                .clicked()
-                {
-                    self.pick_op(Op::Start, Some(row.clone()));
-                }
-                ui.add_enabled(
-                    self.can_write() && s == State::Offline,
-                    egui::Checkbox::new(&mut self.windowed, l.t("Show window", "显示窗口")),
-                );
-                for op in [Op::Stop, Op::Rename, Op::Clone] {
-                    let button = action(ui, op.label(l), self.can_write() && op.allowed(s), false);
-                    if button.clicked() {
-                        self.pick_op(op, Some(row.clone()));
-                    }
-                }
-            });
-            if self.demo {
-                note(
-                    ui,
-                    l.t(
-                        "Instance commands are disabled in demo mode.",
-                        "演示模式下不能执行实例操作。",
-                    ),
-                );
-            } else if self.stale {
-                note(
-                    ui,
-                    l.t(
-                        "Data is stale. Refresh successfully before changing an instance.",
-                        "实例列表已过期，请先成功刷新再进行更改。",
-                    ),
-                );
-            } else if matches!(s, State::Unknown | State::Busy) {
-                note(
-                    ui,
-                    l.t(
-                        "Commands are disabled until a stable state is reported.",
-                        "当前状态未稳定，暂时不能执行操作。",
-                    ),
-                );
-            }
-        });
-    }
-    fn activity(&mut self, ui: &mut Ui) {
-        let l = self.lang;
-        eyebrow(ui, "WORKSPACE    /    02");
-        ui.heading(
-            RichText::new(l.t("Activity log", "操作记录"))
-                .size(31.)
-                .strong(),
-        );
-        note(
-            ui,
-            l.t(
-                "This session only. Newest events are shown first; timestamps are elapsed time.",
-                "仅记录本次会话。最新事件在前，时间为打开工作区后的经过时间。",
-            ),
-        );
-        panel().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}  ·  {}",
-                        self.logs.len(),
-                        l.t("events", "条记录")
-                    ))
-                    .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button(l.t("Clear log", "清空记录")).clicked() {
-                        self.logs.clear();
-                    }
-                });
-            });
-            ui.separator();
-            if self.logs.is_empty() {
-                note(ui, l.t("No events to show.", "暂无操作记录。"));
-            }
-            for item in &self.logs {
-                ui.label(
-                    RichText::new(format!("{}  /  #{:03}", item.time, item.seq))
-                        .monospace()
-                        .small()
-                        .color(if item.err { RED } else { SEA }),
-                );
-                ui.label(&item.msg);
-                ui.separator();
-            }
-        });
-    }
     fn dialogs(&mut self, ctx: &egui::Context) {
         let l = self.lang;
         if self.open_connection {
@@ -1286,7 +786,7 @@ impl App {
                 Op::Clone=>l.t("Copy the stopped instance, including apps, accounts and local data. The copy will use additional disk space. Title is optional.","完整复制已关机的实例，包括应用、账号与本地数据。副本会占用额外空间，名称可留空。"),
                 Op::Rename=>l.t("Change the display name, not the instance index or data.","仅更改显示名称；实例编号和数据不变。"),
             };
-            ui.label(RichText::new(prompt).color(INK));
+            ui.label(RichText::new(prompt));
             if matches!(d.op,Op::Create|Op::Clone|Op::Rename){
                 let hint=l.t("Display name","显示名称");
                 ui.add(egui::TextEdit::singleline(&mut d.input).desired_width(f32::INFINITY).hint_text(hint));
@@ -1312,89 +812,6 @@ impl App {
         }
     }
 }
-impl App {
-    fn workspace(&mut self, ctx: &egui::Context) {
-        self.receive();
-        if self.mutation_pending && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_blocked = true;
-        }
-        if self.auto_refresh
-            && self.dialog.is_none()
-            && !self.open_connection
-            && self.job.is_none()
-            && !self.demo
-        {
-            if self
-                .updated
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
-            {
-                self.refresh(ctx);
-            }
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
-        self.rail(ctx);
-        let l = self.lang;
-        egui::TopBottomPanel::bottom("status-bar")
-            .frame(
-                Frame::new()
-                    .fill(Color32::WHITE)
-                    .inner_margin(Margin::symmetric(17, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(job) = self.job.as_ref() {
-                        ui.spinner();
-                        ui.label(RichText::new(job).color(SEA).strong());
-                        if self.close_blocked {ui.label(RichText::new(l.t("A command is still running. Wait for it to finish before closing.","操作仍在进行，请等它结束后再关闭窗口。")).strong().color(AMBER));}
-                    } else {
-                        circle_indicator(ui, if self.stale { AMBER } else { SEA });
-                        note(
-                            ui,
-                            if self.demo {
-                                l.t("Read-only workspace", "只读工作区")
-                            } else if self.stale {
-                                l.t("Refresh required", "请刷新")
-                            } else {
-                                l.t("Ready", "就绪")
-                            },
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(cli) = self.cli.as_ref() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(cli.root().display().to_string())
-                                        .monospace()
-                                        .size(11.)
-                                        .color(MUTED),
-                                )
-                                .truncate(),
-                            );
-                        } else {
-                            note(ui, "MODAVD  /  LOCAL WORKSPACE");
-                        }
-                    });
-                });
-            });
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(PAGE)
-                    .inner_margin(Margin::symmetric(23, 18)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("page")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.view {
-                        View::Instances => self.instances(ui, ctx),
-                        View::Activity => self.activity(ui),
-                    });
-            });
-        self.dialogs(ctx);
-    }
-}
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.workspace(ctx);
@@ -1410,8 +827,9 @@ fn main() -> eframe::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Vec2::new(1100., 780.))
-            .with_min_inner_size(Vec2::new(740., 580.))
+            .with_inner_size(Vec2::new(1144., 702.))
+            .with_min_inner_size(Vec2::new(480., 500.))
+            .with_decorations(false)
             .with_title("ModAVD Rust Manager"),
         ..Default::default()
     };
@@ -1426,7 +844,7 @@ mod ui_tests {
     use super::*;
     #[test]
     fn unknown_and_transition_refuse_commands() {
-        let mut row = demo_rows().remove(1);
+        let mut row = test_rows().remove(1);
         assert!(Op::Start.allowed(row.state()));
         row.busy = "maintenance".into();
         assert_eq!(row.state(), State::Busy);
@@ -1444,7 +862,7 @@ mod ui_tests {
     }
     #[test]
     fn rename_requires_a_new_nonempty_name() {
-        let row = demo_rows().remove(2);
+        let row = test_rows().remove(2);
         let mut d = Dialog {
             op: Op::Rename,
             target: Some(row.clone()),
@@ -1466,7 +884,19 @@ mod ui_tests {
             events,
             ..Default::default()
         };
-        ctx.run(input, |ctx| app.workspace(ctx))
+        ctx.run(input, |ctx| {
+            if app.cli.is_none() && !app.rows.is_empty() {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if app.view == View::Activity {
+                        app.activity(ui);
+                    } else {
+                        app.instances(ui, ctx);
+                    }
+                });
+            } else {
+                app.workspace(ctx);
+            }
+        })
     }
     fn text_center(out: &egui::FullOutput, text: &str) -> egui::Pos2 {
         out.shapes
@@ -1500,32 +930,31 @@ mod ui_tests {
         }
     }
     #[test]
-    fn actual_demo_ui_can_select_navigate_and_never_executes() {
+    fn actual_inventory_selection_and_disconnected_mutation_gate() {
         let ctx = egui::Context::default();
-        let mut app = App::new(
+        let mut app = App::unconnected(
             &ctx,
-            Options {
-                demo: true,
+            &Options {
                 lang: Some(Lang::En),
                 ..Default::default()
             },
         );
+        app.job = None;
+        app.set_rows(test_rows());
         let _ = frame(&ctx, &mut app, vec![]);
         let first = frame(&ctx, &mut app, vec![]);
         let row = text_center(&first, "Release candidate");
         click(&ctx, &mut app, row);
         assert_eq!(app.selected.as_deref(), Some("1"));
-        let second = frame(&ctx, &mut app, vec![]);
-        let activity = text_center(&second, "Activity");
-        click(&ctx, &mut app, activity);
-        let log = frame(&ctx, &mut app, vec![]);
-        let _ = text_center(&log, "Activity log");
-        assert!(!app.can_write());
-        app.connect(
-            &ctx,
-            Some(PathBuf::from("/nonexistent/do-not-launch")),
-            None,
+        let ins = text_center(&frame(&ctx, &mut app, vec![]), "Overview");
+        assert!(
+            ins.x > 780.,
+            "selected properties should be visible on the right"
         );
+        app.view = View::Activity;
+        let log = frame(&ctx, &mut app, vec![]);
+        let _ = text_center(&log, "Clear log");
+        assert!(!app.can_write());
         app.mutate(
             &ctx,
             Mutation {
@@ -1535,15 +964,14 @@ mod ui_tests {
                 window: false,
             },
         );
-        assert!(app.demo && app.cli.is_none() && app.job.is_none());
+        assert!(app.cli.is_none() && app.job.is_none());
     }
     #[test]
     fn close_is_deferred_only_during_mutation() {
         let ctx = egui::Context::default();
-        let mut app = App::new(
+        let mut app = App::unconnected(
             &ctx,
-            Options {
-                demo: true,
+            &Options {
                 ..Default::default()
             },
         );
@@ -1556,7 +984,19 @@ mod ui_tests {
                 .or_default()
                 .events
                 .push(egui::ViewportEvent::Close);
-            let out = ctx.run(input, |ctx| app.workspace(ctx));
+            let out = ctx.run(input, |ctx| {
+                if app.cli.is_none() && !app.rows.is_empty() {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if app.view == View::Activity {
+                            app.activity(ui);
+                        } else {
+                            app.instances(ui, ctx);
+                        }
+                    });
+                } else {
+                    app.workspace(ctx);
+                }
+            });
             assert_eq!(
                 out.viewport_output[&egui::ViewportId::ROOT]
                     .commands
@@ -1567,11 +1007,94 @@ mod ui_tests {
         }
     }
     #[test]
-    fn filtering_uses_name_engine_and_id() {
-        let r = demo_rows().remove(1);
-        assert!(r.matches(" RELEASE "));
-        assert!(r.matches("next"));
-        assert!(r.matches("1"));
-        assert!(!r.matches("missing"));
+    fn virtual_inventory_does_not_paint_offscreen_rows() {
+        let ctx = egui::Context::default();
+        let mut app = App::unconnected(
+            &ctx,
+            &Options {
+                lang: Some(Lang::En),
+                path: Some(PathBuf::from("/nonexistent-modavd-gui-test")),
+                ..Default::default()
+            },
+        );
+        let template = test_rows().remove(0);
+        app.set_rows(
+            (0..5000)
+                .map(|i| Row {
+                    id: i.to_string(),
+                    name: format!("TestDevice-{i:04}"),
+                    ..template.clone()
+                })
+                .collect(),
+        );
+        for is_gallery in [false, true] {
+            app.gallery = is_gallery;
+            for _ in 0..2 {
+                let out = frame(&ctx, &mut app, vec![]);
+                let seen=out.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text.starts_with("TestDevice-"))).count();
+                assert!(seen > 0 && seen < 36, "unexpected visible count: {seen}");
+            }
+        }
+    }
+    #[test]
+    fn reports_replace_failed_or_stale_values_without_masking_other_errors() {
+        let ctx = egui::Context::default();
+        let mut app = App::unconnected(&ctx, &Options::default());
+        app.error = Some("other workspace error".into());
+        app.tx
+            .send(Event::Components(Ok(vec![ComponentRow {
+                name: "formerly present".into(),
+                present: true,
+                detail: String::new(),
+            }])))
+            .unwrap();
+        app.receive();
+        assert_eq!(app.components.as_ref().unwrap().as_ref().unwrap().len(), 1);
+        app.tx
+            .send(Event::Components(Err("checking failed".into())))
+            .unwrap();
+        app.receive();
+        assert!(matches!(app.components, Some(Err(_))));
+        app.tx.send(Event::Components(Ok(vec![]))).unwrap();
+        app.receive();
+        assert!(matches!(app.components,Some(Ok(ref rows)) if rows.is_empty()));
+        assert_eq!(app.error.as_deref(), Some("other workspace error"));
+    }
+    #[test]
+    fn handshake_error_log_is_accessible_without_a_cli() {
+        let ctx = egui::Context::default();
+        let mut app = App::unconnected(
+            &ctx,
+            &Options {
+                lang: Some(Lang::En),
+                ..Default::default()
+            },
+        );
+        app.fault("Handshake failed.\nDetailed instructions only in activity log.".into());
+        let _ = frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, text_center(&out, "Open logs"));
+        assert!(app.cli.is_none() && app.view == View::Activity);
+        assert!(app.logs.iter().any(|e| {
+            e.msg
+                .ends_with("Detailed instructions only in activity log.")
+        }));
+        let _ = text_center(&frame(&ctx, &mut app, vec![]), "Clear log");
+    }
+    #[test]
+    fn new_disconnected_workspace_does_not_offer_fabricated_instances() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Options {
+                lang: Some(Lang::En),
+                path: Some(PathBuf::from("/nonexistent-modavd-gui-test")),
+                ..Default::default()
+            },
+        );
+        let _ = frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let _ = text_center(&out, "Connect to ModAVD");
+        assert!(app.rows.is_empty());
     }
 }

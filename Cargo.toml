@@ -1,6 +1,6 @@
 [package]
 name = "modavd-rust-manager"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2024"
 description = "A native desktop interface for the ModAVD command-line manager"
 publish = false

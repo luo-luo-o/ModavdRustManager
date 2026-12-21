@@ -1,0 +1,87 @@
+{
+  "ok": true,
+  "data": {
+    "components": [
+      {
+        "id": "platform-tools",
+        "name": "平台工具（adb）",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": false,
+        "local_sdk": false
+      },
+      {
+        "id": "emulator",
+        "name": "Android Emulator Preview 37.1.11",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": false,
+        "local_sdk": false
+      },
+      {
+        "id": "system-image",
+        "name": "系统镜像 Android 37.0 Google Play x86_64",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": false,
+        "local_sdk": false
+      },
+      {
+        "id": "launcher",
+        "name": "应用列表桌面",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": true,
+        "local_sdk": false
+      },
+      {
+        "id": "ime",
+        "name": "宿主输入法 org.modavd.ime",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": true,
+        "local_sdk": false
+      },
+      {
+        "id": "installer",
+        "name": "应用安装器 InstallerX-Revived",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": true,
+        "local_sdk": false
+      },
+      {
+        "id": "emulator-sdk",
+        "name": "Android Emulator SDK 37.3.10",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": false,
+        "local_sdk": false
+      },
+      {
+        "id": "window",
+        "name": "窗口程序",
+        "version": "",
+        "build": "",
+        "installed": false,
+        "optional": true,
+        "local_sdk": false
+      }
+    ],
+    "kernelsu": {
+      "version": "",
+      "ready": false
+    },
+    "play_store": {
+      "version": "",
+      "ready": false
+    }
+  }
+}

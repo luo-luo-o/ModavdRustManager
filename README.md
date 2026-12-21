@@ -1,45 +1,47 @@
 # ModAVD Rust Manager
 
-一个管理本机 ModAVD 实例的 Windows x64 桌面前端。左侧连接安装目录，中间查看实例，选中一项即可启动、停止或管理它。界面用 Rust 和 egui 编写；实际操作由你已安装的官方 CLI 执行。**不含模拟器、Android 镜像或官方管理器，不会替换它们。**
+在 Windows x64 上管理本机 ModAVD 实例的 Rust 桌面前端。界面参考[官方 FlutterUI](https://github.com/ModAVD/ModAVDManager/tree/9beb92b682bfb4af3219762d76d3747e51fc7a7a/ui/flutter)的实例工作区；真正的操作由你信任的官方 CLI 执行。**不含模拟器、Android 镜像或官方管理器，也不替换它们。**
 
-## 下载 Windows 测试版
+## 下载安装
 
-到 [v0.1.0-beta.1 预发行页](https://github.com/luo-luo-o/ModavdRustManager/releases/tag/v0.1.0-beta.1)，在 **Assets** 里下载 `modavd-rust-manager-v0.1.0-beta.1-windows-x64.zip` 和旁边的 `SHA256SUMS.txt`，不要下载自动生成的 **Source code** 当运行包。在 PowerShell 验证 ZIP 的 SHA-256，确认与清单一致后解压：
+到 [Releases](https://github.com/luo-luo-o/ModavdRustManager/releases) 下载最新已发布的 Windows x64 测试版 ZIP 和对应的 `SHA256SUMS.txt`。不要把 GitHub 自动生成的 **Source code** 当成安装包。在 PowerShell 用 `Get-FileHash <ZIP 文件路径> -Algorithm SHA256` 计算摘要，与发布页的清单比对后再解压。旧版与本分支的界面和功能可能不同。
+
+## 第一次连接
+
+1. 先按[官方安装说明](https://modavd.github.io/)准备一套可运行的 ModAVD。以下以 [ModAVD v0.55.1 整包](https://github.com/ModAVD/ModAVD/releases/tag/v0.55.1)为例，安装目录下应有 `tools\modavd.exe`。
+2. 将本程序解压在另一个目录，不覆盖 ModAVD 任何文件。双击 `modavd-rust-manager.exe`，打开连接面板，浏览并选择 **ModAVD 根目录**（如 `D:\ModAVD`），再连接。
+3. 如果连接后列表为空，该安装还没有实例，或选错了根目录。**未连接时不会展示任何模拟实例。** 查询失败与真实空列表是不同状态，先查看错误再继续。
+
+也可从 PowerShell 直接指定：
 
 ```powershell
-Get-FileHash .\modavd-rust-manager-v0.1.0-beta.1-windows-x64.zip -Algorithm SHA256
+.\modavd-rust-manager.exe --root 'D:\ModAVD'
 ```
 
-这是测试版，不是稳定版，普通更新无需发布。原生 Windows 构建和单测不代表真实 WHPX / Android 启动或游戏兼容性已经验收。
+**不要选安装根目录的 `ModAVD.exe`**：那是官方图形管理器。命令行程序在 `tools\modavd.exe`。使用官方独立 CLI 包时可显式配对：
 
-## 第一次打开
+```powershell
+.\modavd-rust-manager.exe --cli 'D:\Manager\tools\modavd.exe' --root 'D:\ModAVD'
+```
 
-1. **只想看看界面？** 解压 GUI 包，在解压目录打开 PowerShell，运行下面这条。此模式使用示例数据，不调用 CLI，也不能修改实例。
-   ```powershell
-   .\modavd-rust-manager.exe --demo --lang zh
-   ```
-2. **要管理真实实例？** 先按[官方安装说明](https://modavd.github.io/)准备一套可运行的 [ModAVD 整包](https://github.com/ModAVD/ModAVD/releases/tag/v0.55.1)。安装目录中应有 `tools\modavd.exe`。GUI 解压在另一个目录即可，无需覆盖官方文件。
-3. 双击 `modavd-rust-manager.exe`，点 **连接安装目录**，选择 ModAVD 根目录，例如 `D:\ModAVD`。左侧从“只读演示”变成“本地 CLI”后，列表才是真实实例。也可以直接指定目录：
-   ```powershell
-   .\modavd-rust-manager.exe --root 'D:\ModAVD'
-   ```
-
-**不要选顶层的 `ModAVD.exe`**：那是官方图形管理器，命令行在 `tools\modavd.exe`。若根目录内有多个版本，请先确认选的是测试实例所在的安装。想每次自动连接，可设置当前用户的 `MODAVD_ROOT`，或在启动快捷方式中添加 `--root` 参数。没有可用的中文系统字体时，GUI 回退到英文；也可用 `--lang en` 手动选择英文。
+只选择你信任的官方程序。可用当前用户的 `MODAVD_ROOT` 或快捷方式指定默认路径；有需要时用 `--lang zh` 或 `--lang en` 指定语言。系统缺少可用的中文字体时，可切换至英文。
 
 ## 可以做什么
 
-| 任务 | 在界面里怎么做 |
+| 入口 | 用途 |
 | --- | --- |
-| 查找实例 | 按名称、编号或引擎搜索，按运行状态筛选。可以手动刷新，或开启 15 秒自动刷新。 |
-| 开机与关机 | 选中已关机实例，选择带窗口或无窗口启动；选中运行中的实例可停止。切换显示方式先停止再启动。 |
-| 管理实例 | 新建使用 Next 引擎；已关机的实例可改名、克隆。本版不提供删除按钮：协议 2 的实例编号可被重用，不能安全地把旧列表中的一行当作永久身份；删除请用官方管理器。 |
-| 查看结果 | 活动记录显示本次打开 GUI 后的操作和错误。列表刷新失败会禁用写操作，防止按旧状态误改实例。 |
+| 模拟器 | 搜索、筛选和排序真实实例；使用表格或卡片查看，选中后查看详情。窗口较窄时会收起部分列，没有上报的数据用占位显示。卡片不显示实时画面。 |
+| 实例操作 | 新建 Next 实例；可对已关机实例改名和克隆，按需带窗口或无窗口启动；对运行中的实例发出停止请求。状态未知、刷新失败或不满足前置条件时不允许写操作。 |
+| 引擎组件 | 按需读取 CLI 的组件状态；区分已安装的 SDK 部件与单独的可选组件，不安装或切换引擎。 |
+| 存储空间 | 按需扫描选定的安装目录，显示各类别及实例的已分配磁盘空间。扫描不完整时不要把统计值当成精确总量。 |
+| 任务中心、诊断与日志 | 查看本次打开后发起的操作及错误，按需运行只读的环境诊断。 |
+| 设置 | 切换浅色、深色或跟随系统；连接后可开启每 15 秒刷新实例列表。 |
 
-创建、克隆、改名都会更改对应安装下的数据。初次体验建议用可丢弃的实例，重要数据先备份。应用不负责安装、升级、修复整包或管理 Android 内部；需要这些功能时仍用官方工具。
+请先用可丢弃的实例体验写操作，重要数据先备份。本版不提供删除实例功能：协议 2 的实例编号可被再次使用，不能把旧列表的一行当成永久身份。本程序也不负责安装、升级、修复 ModAVD，不自动提权，不代为开启 Windows 功能。需要这些能力时请使用官方工具。
 
-## 连不上时，先用只读命令确认
+## 连不上时怎么查
 
-在 PowerShell 里将目录替换成自己的路径：
+替换下面第一行的根路径，在 PowerShell 运行只读命令：
 
 ```powershell
 $root = 'D:\ModAVD'
@@ -47,28 +49,25 @@ $root = 'D:\ModAVD'
 & "$root\tools\modavd.exe" --root $root --json list
 ```
 
-- 若使用官方独立 CLI 包，而不是整包中的 CLI，可手动配对：
-  `modavd-rust-manager.exe --cli "D:\Manager\tools\modavd.exe" --root "D:\ModAVD"`。只选择你信任的官方 CLI。
-- 两条命令都找不到文件：检查是不是选中了安装包的上一级目录、独立 GUI 下载目录或 Android SDK 子目录。
-- `list` 成功但列表为空：这是一个可连接的安装，只是还没有实例。若与预期不符，检查根目录，不要在另一个安装里重建实例。
-- `list` 已能返回实例但启动失败：在“活动记录”查看 CLI 错误和建议。Windows 虚拟化与引擎配置请按[官方文档](https://modavd.github.io/)检查；GUI 不会为你开启 Windows 功能或自动提权。
-- 本版按 [ModAVD v0.55.1](https://github.com/ModAVD/ModAVD/releases/tag/v0.55.1) 与 [ModAVDManager v1.0.0](https://github.com/ModAVD/ModAVDManager/tree/v1.0.0) 的 CLI 协议 2 实现。程序先读取 CLI 协议版本，只有识别到版本 2 才允许写操作；不认识的版本不要尝试强行开机。两者版本号独立；`version` 显示管理器版本，不是整包版本。不要把 “main 文档中存在某命令” 当作旧整包已支持它。
+- 找不到命令：检查是否误选了安装包的上一级目录、独立 GUI 所在目录或 Android SDK 子目录。
+- 连接失败：本程序按 [ModAVD v0.55.1](https://github.com/ModAVD/ModAVD/releases/tag/v0.55.1) 与 [ModAVDManager v1.0.0](https://github.com/ModAVD/ModAVDManager/tree/v1.0.0) 的 CLI 协议 2 实现。启动时先确认协议版本。不认识的版本不能连接。CLI 的版本号和整包的版本号不一样；不要把新文档里的命令当作旧整包已支持。
+- 能列出实例，但开机失败：查看 **任务中心** 或 **诊断与日志**中的报错。按[官方文档](https://modavd.github.io/)检查主机的虚拟化和引擎配置。
 
-## 从源码构建或下载 CI 包
+## 从源码构建
 
-在 Windows x64 安装 [Rust stable（MSVC 工具链）](https://www.rust-lang.org/tools/install) 和 Visual Studio Build Tools 的“使用 C++ 的桌面开发”（含 Windows SDK）。在项目目录执行：
+在 Windows x64 安装 [Rust stable (MSVC)](https://www.rust-lang.org/tools/install)，并安装 Visual Studio Build Tools 中的「使用 C++ 的桌面开发」（含 Windows SDK）。在项目目录运行：
 
 ```powershell
 cargo fmt --all -- --check
 cargo test --locked --all-targets
 cargo build --locked --release
-.\target\release\modavd-rust-manager.exe --demo
+.\target\release\modavd-rust-manager.exe --root 'D:\ModAVD'
 ```
 
-[Windows desktop build](https://github.com/luo-luo-o/ModavdRustManager/actions/workflows/ci.yml) 在推送到 main 及以 main 为目标的 PR 上检查格式、单测和 Windows x64 release 编译。**默认不上传包，也不使用 Actions 缓存。** 需要下载包时，有权限的维护者可点 **Run workflow** 并勾选 **Upload a Windows x64 ZIP…**。构建成功后，在该次运行的 **Artifacts** 下载 `modavd-rust-manager-<版本>-windows-x64-<提交前缀>`，一天后到期。
+[Windows desktop build](https://github.com/luo-luo-o/ModavdRustManager/actions/workflows/ci.yml) 检查格式、运行单测、构建 Windows x64 版；默认不上传包。有仓库权限的维护者可以手动触发并选择上传 ZIP。解压后可用 `Get-FileHash .\modavd-rust-manager.exe -Algorithm SHA256` 对照包内清单验证 EXE。
 
-解压后可运行 `Get-FileHash .\modavd-rust-manager.exe -Algorithm SHA256`，与包内 `SHA256SUMS.txt` 及该次构建摘要比对。测试使用了官方 Linux CLI 的只读输出样例，来源和复验步骤见[协议测试记录](https://github.com/luo-luo-o/ModavdRustManager/blob/main/tests/fixtures/README.md)。CI 编译和这些测试不等于 WHPX 真机启动、游戏兼容性或所有版本验收。
+协议测试使用官方 CLI 的只读输出，见[测试记录](tests/fixtures/README.md)。在 Linux 上还用原版 ModAVDManager 1.0.0 CLI 实际查询了隔离目录的组件和磁盘占用；该查询未启动模拟器。[FlutterUI 对照记录](docs/flutter-parity-validation.md)区分源码比对、界面测试和 Windows 环境的验证范围。**Linux 单测、Windows 交叉编译或 CI 均不能代替 Windows 实机的 WHPX、Android 或游戏验收。**
 
 ## 项目边界
 
-这是独立的第三方 GUI，不是 ModAVD 官方发布，也未使用上游 Logo。与官方 CLI 的边界是进程参数、JSON 标准输出与诊断标准错误；不直接读写实例的内部配置文件。GUI 主要依赖 [egui/eframe](https://github.com/emilk/egui) 和 [rfd](https://github.com/PolyMeilex/rfd)；锁定版本见 `Cargo.lock`，Windows 包的 `THIRD-PARTY\` 含依赖声明和随 crate 提供的许可文件。[官方管理器](https://github.com/ModAVD/ModAVDManager)和[模拟器](https://github.com/ModAVD/ModAVD)的源码、许可与发布渠道独立。
+这是独立的第三方 GUI，不是 ModAVD 官方发布，也未使用上游 Logo。通过进程参数、JSON 输出和错误信息调用官方 CLI，不直接修改实例的内部配置。依赖 [egui/eframe](https://github.com/emilk/egui) 和 [rfd](https://github.com/PolyMeilex/rfd)；锁定版本见 `Cargo.lock`。Windows 包内的 `THIRD-PARTY/` 收录依赖声明与随包提供的许可文件。[官方管理器](https://github.com/ModAVD/ModAVDManager)和[模拟器](https://github.com/ModAVD/ModAVD)的源码、许可与发布渠道独立。

@@ -23,6 +23,39 @@ pub struct Instance {
     pub cpu: Option<u32>,
     pub memory_mb: Option<u32>,
     pub fps: Option<u32>,
+    /// Only shown when the selected CLI reports dimensions or a resolution.
+    pub resolution: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComponentRow {
+    pub name: String,
+    pub present: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstanceUsage {
+    pub id: String,
+    pub total_bytes: u64,
+    pub data_bytes: u64,
+    pub overlay_bytes: u64,
+    pub other_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageReport {
+    // Allocated bytes under this ModAVD root, not the drive's used capacity.
+    pub total_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub components_bytes: u64,
+    pub instances_bytes: u64,
+    pub cache_bytes: u64,
+    pub logs_bytes: u64,
+    pub other_bytes: u64,
+    pub unreadable: u64,
+    pub skipped_links: u64,
+    pub instances: Vec<InstanceUsage>,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +187,20 @@ impl Cli {
         parse_list(&self.run(Operation::List)?)
     }
 
+    /// One report for the whole installation; let the CLI select the package's
+    /// component manifest. Never download missing components from this page.
+    pub fn components(&self) -> Result<Vec<ComponentRow>> {
+        self.verify_protocol()?;
+        parse_components(&self.run(Operation::Components)?)
+    }
+
+    /// Official allocation scanner; sparse files are measured on disk by the
+    /// CLI. No per-instance subprocess or recursive GUI-side directory walk.
+    pub fn usage(&self) -> Result<StorageReport> {
+        self.verify_protocol()?;
+        parse_usage(&self.run(Operation::Usage)?)
+    }
+
     /// Root-level readiness is not a guarantee that every specific engine can boot.
     pub fn diagnose(&self) -> Result<String> {
         let v = self.verify_protocol()?;
@@ -245,7 +292,14 @@ impl Cli {
         let err = drain(stderr, ERR_LIMIT);
         // Read-only inventory can be retried. Never time-kill a write/create/
         // stop halfway through: these own upstream locks and may have side effects.
-        let status = if matches!(op, Operation::List | Operation::Check | Operation::Version) {
+        let status = if matches!(
+            op,
+            Operation::List
+                | Operation::Check
+                | Operation::Version
+                | Operation::Components
+                | Operation::Usage
+        ) {
             let since = Instant::now();
             loop {
                 match child.try_wait() {
@@ -288,6 +342,8 @@ enum Operation<'a> {
     Version,
     Check,
     List,
+    Components,
+    Usage,
     Start { id: &'a str, window: bool },
     Stop(&'a str),
     Create(&'a str),
@@ -324,6 +380,8 @@ impl Operation<'_> {
             Self::Version => (vec!["version"], None),
             Self::Check => (vec!["check"], None),
             Self::List => (vec!["list"], None),
+            Self::Components => (vec!["components", "status"], None),
+            Self::Usage => (vec!["usage"], None),
             Self::Start { id, window } => (
                 vec![
                     "start",
@@ -497,9 +555,112 @@ fn parse_list(data: &Value) -> Result<Vec<Instance>> {
             cpu: positive_config(row, "cpu"),
             memory_mb: positive_config(row, "memory_mb"),
             fps: positive_config(row, "fps"),
+            resolution: match (
+                positive_config(row, "width"),
+                positive_config(row, "height"),
+            ) {
+                (Some(w), Some(h)) => Some(format!("{w} × {h}")),
+                _ => positive_config(row, "resolution").map(|p| format!("{p}p")),
+            },
         });
     }
     Ok(result)
+}
+
+// ModAVDManager v1.0.0 internal/emu/precheck/types.go and
+// internal/cli/commands.go (ComponentsStatusResult). Optional add-ons are
+// explicitly marked and never counted as missing required components.
+fn parse_components(data: &Value) -> Result<Vec<ComponentRow>> {
+    let list = data["components"]
+        .as_array()
+        .ok_or("CLI 未返回 components 数组。")?;
+    let mut rows = Vec::with_capacity(list.len());
+    for row in list {
+        let name = row["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| row["id"].as_str().filter(|s| !s.trim().is_empty()))
+            .ok_or("组件缺少名称或标识。")?;
+        let present = row["installed"].as_bool().ok_or("组件缺少安装状态。")?;
+        let mut detail = Vec::new();
+        if let Some(ver) = row["version"].as_str().filter(|s| !s.trim().is_empty()) {
+            detail.push(display_excerpt(ver, 80));
+        }
+        if let Some(build) = row["build"].as_str().filter(|s| !s.trim().is_empty()) {
+            detail.push(format!("Build {}", display_excerpt(build, 80)));
+        }
+        if row["optional"].as_bool() == Some(true) {
+            detail.push("可选组件".into());
+        }
+        if row["local_sdk"].as_bool() == Some(true) {
+            detail.push("本地 SDK".into());
+        }
+        rows.push(ComponentRow {
+            name: display_excerpt(name, 160),
+            present,
+            detail: detail.join(" · "),
+        });
+    }
+    for (key, name) in [("play_store", "Google Play 商店"), ("kernelsu", "KernelSU")] {
+        if let Some(addon) = data.get(key).filter(|v| !v.is_null()) {
+            // Component availability in this root only; not installed or
+            // enabled *inside* an instance, and no installation is performed.
+            let present = addon["ready"].as_bool().ok_or("附加组件缺少就绪状态。")?;
+            let version = addon["version"].as_str().filter(|s| !s.trim().is_empty());
+            rows.push(ComponentRow {
+                name: name.into(),
+                present,
+                detail: version
+                    .map(|v| format!("可选资源 · {}", display_excerpt(v, 80)))
+                    .unwrap_or_else(|| "可选资源".into()),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+// internal/usage/usage.go: free_bytes can be null; zero is a legitimate
+// allocation. Never coerce absent/invalid byte counts to zero.
+fn parse_usage(data: &Value) -> Result<StorageReport> {
+    let number = |row: &Value, key: &str| {
+        row.get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("CLI 存储报告的 {key} 缺失或不是非负整数。"))
+    };
+    let list = data["instances"]
+        .as_array()
+        .ok_or("CLI 存储报告缺少 instances 数组。")?;
+    let mut instances = Vec::with_capacity(list.len());
+    let mut seen = HashSet::new();
+    for row in list {
+        let index = number(row, "index")?;
+        if index > u32::MAX as u64 || !seen.insert(index) {
+            return Err("CLI 存储报告包含无效或重复的实例编号。".into());
+        }
+        instances.push(InstanceUsage {
+            id: index.to_string(),
+            total_bytes: number(row, "total_bytes")?,
+            data_bytes: number(row, "data_bytes")?,
+            overlay_bytes: number(row, "overlay_bytes")?,
+            other_bytes: number(row, "other_bytes")?,
+        });
+    }
+    let free = match data.get("free_bytes") {
+        None | Some(Value::Null) => None,
+        _ => Some(number(data, "free_bytes")?),
+    };
+    Ok(StorageReport {
+        total_bytes: number(data, "total_bytes")?,
+        free_bytes: free,
+        components_bytes: number(data, "components_bytes")?,
+        instances_bytes: number(data, "instances_bytes")?,
+        cache_bytes: number(data, "cache_bytes")?,
+        logs_bytes: number(data, "logs_bytes")?,
+        other_bytes: number(data, "other_bytes")?,
+        unreadable: number(data, "unreadable")?,
+        skipped_links: number(data, "skipped_links")?,
+        instances,
+    })
 }
 
 fn positive_config(row: &Value, key: &str) -> Option<u32> {
@@ -623,6 +784,88 @@ mod tests {
             parse_list(&json!({"instances":[future]})).unwrap()[0].busy,
             "new_lock"
         );
+    }
+
+    #[test]
+    fn reports_validate_the_official_schema_without_making_up_numbers() {
+        let items = json!({"components":[{"id":"emu","name":"Emulator","version":"37.3.10",
+            "installed": false,"build":"145", "optional":false,"local_sdk":true}],
+            "play_store":{"ready":true, "version":"12"}, "kernelsu":{"ready":false, "version":""}});
+        let parsed = parse_components(&items).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert!(!parsed[0].present);
+        assert!(parsed[0].detail.contains("37.3.10"));
+        assert!(parsed[1].present && !parsed[2].present);
+        assert!(
+            parse_components(&json!({"components":[{"name":"SDK","installed":"true"}]})).is_err()
+        );
+        assert!(parse_components(&json!({"components":null})).is_err());
+        let row = json!({"index":2,"total_bytes":1024,"data_bytes":0,"overlay_bytes":1024,"other_bytes":0});
+        let mut usage = json!({"total_bytes":5196, "free_bytes":null, "instances_bytes":1024,
+            "components_bytes":4096,"cache_bytes":64,"logs_bytes":12, "other_bytes":0,
+            "instances":[row],"unreadable":2,"skipped_links":1});
+        let parsed = parse_usage(&usage).unwrap();
+        assert_eq!(parsed.total_bytes, 5196);
+        assert_eq!(parsed.free_bytes, None);
+        assert_eq!(parsed.instances[0].overlay_bytes, 1024);
+        assert_eq!(parsed.unreadable, 2);
+        assert_eq!(parsed.skipped_links, 1);
+        usage["free_bytes"] = json!(0);
+        assert_eq!(parse_usage(&usage).unwrap().free_bytes, Some(0));
+        usage["free_bytes"] = json!(-1);
+        assert!(parse_usage(&usage).is_err());
+        usage["free_bytes"] = Value::Null;
+        usage["instances"] = json!([row, row]);
+        assert!(parse_usage(&usage).is_err());
+        usage["instances"] = json!([]);
+        usage.as_object_mut().unwrap().remove("cache_bytes");
+        assert!(parse_usage(&usage).is_err());
+    }
+
+    // Captured with the released Linux x64 v1.0.0 binary in an isolated
+    // SDK root. components is projected to public fields (no local paths).
+    #[test]
+    fn real_official_component_and_usage_responses() {
+        let c = decode(
+            include_bytes!("../tests/fixtures/component-status-linux-v1.json"),
+            b"",
+            true,
+            "0",
+        )
+        .unwrap();
+        let rows = parse_components(&c).unwrap();
+        assert_eq!(rows.len(), 10);
+        assert!(rows.iter().any(|r| r.name.contains("37.1.11")));
+        assert!(!rows.iter().any(|r| r.present));
+        let u = decode(
+            include_bytes!("../tests/fixtures/usage-linux-v1.json"),
+            b"",
+            true,
+            "0",
+        )
+        .unwrap();
+        let result = parse_usage(&u).unwrap();
+        assert_eq!(
+            result.total_bytes,
+            result.components_bytes + result.other_bytes
+        );
+        assert!(result.free_bytes.is_some());
+        assert!(result.instances.is_empty());
+    }
+
+    #[test]
+    fn display_resolution_comes_from_the_cli_not_an_engine_default() {
+        let mut row = json!({"index":0,"name":"mas_0","status":"offline","busy":"","config":{}});
+        let resolution = |r: &Value| {
+            parse_list(&json!({"instances":[r]})).unwrap()[0]
+                .resolution
+                .clone()
+        };
+        assert_eq!(resolution(&row), None);
+        row["config"] = json!({"width":1920,"height":1080,"resolution":720});
+        assert_eq!(resolution(&row).as_deref(), Some("1920 × 1080"));
+        row["config"] = json!({"width":0,"height":1080,"resolution":720});
+        assert_eq!(resolution(&row).as_deref(), Some("720p"));
     }
 
     #[test]
@@ -815,6 +1058,8 @@ fn main(){
         "version" if std::path::Path::new("future-protocol").exists()=>r#"{"ok":true,"data":{"version":"future","protocol":99}}"#,
         "version"=>r#"{"ok":true,"data":{"version":"1.0.0","protocol":2}}"#,
         "check"=>r#"{"ok":true,"data":{"ready":false,"items":[]}}"#,
+        "components" if args[4]=="status"=>r#"{"ok":true,"data":{"components":[]}}"#,
+        "usage"=>r#"{"ok":true,"data":{"total_bytes":0,"free_bytes":null,"instances_bytes":0,"components_bytes":0,"cache_bytes":0,"logs_bytes":0,"other_bytes":0,"instances":[],"unreadable":0,"skipped_links":0}}"#,
         "list"=>r#"{"ok":true,"data":{"instances":[{"index":3,"name":"mas_3","title":"A B","status":"offline","running":false,"booted":false,"busy":""}]}}"#,
         "set"|"start"=>r#"{"ok":true,"data":{"instance":{"index":3}}}"#,
         "clone"=>r#"{"ok":true,"data":{"source":3,"instance":{"index":4}}}"#,
@@ -842,6 +1087,10 @@ fn main(){
         assert_eq!(Cli::new(executable.clone()).unwrap().root(), root);
         let args = || std::fs::read_to_string(root.join("last-argv.txt")).unwrap();
         assert_eq!(cli.list().unwrap()[0].name, "A B");
+        assert!(cli.components().unwrap().is_empty());
+        assert_eq!(args(), "components\nstatus");
+        assert_eq!(cli.usage().unwrap().free_bytes, None);
+        assert_eq!(args(), "usage");
         cli.start_with_window("3", true).unwrap();
         assert_eq!(args(), "start\n3\n--window");
         cli.start_with_window("3", false).unwrap();
@@ -858,6 +1107,10 @@ fn main(){
         assert!(cli.stop("--all").is_err());
         assert_eq!(args(), "check");
         std::fs::write(root.join("future-protocol"), "").unwrap();
+        assert!(cli.components().unwrap_err().contains("99"));
+        assert_eq!(args(), "version");
+        assert!(cli.usage().unwrap_err().contains("99"));
+        assert_eq!(args(), "version");
         assert!(cli.stop("3").unwrap_err().contains("99"));
         assert_eq!(
             args(),
