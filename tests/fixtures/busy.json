@@ -1,0 +1,1 @@
+{"ok":false,"error":{"code":"busy","message":"ModAVD 实例 2 正被另一个 modavd 改动（新建、改设置或删除），等了 10 秒仍没改完","details":{"lock":"config","reason":"locked"}}}

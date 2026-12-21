@@ -1,2 +1,4 @@
+/.coord
 /target/
 /dist/
+*.pdb

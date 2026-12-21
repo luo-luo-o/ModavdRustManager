@@ -1,0 +1,15 @@
+[package]
+name = "modavd-rust-manager"
+version = "0.1.0"
+edition = "2024"
+description = "A native desktop interface for the ModAVD command-line manager"
+publish = false
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11"] }
+rfd = "0.15"
+serde_json = "1"
+
+[[bin]]
+name = "modavd-rust-manager"
+path = "src/main.rs"
