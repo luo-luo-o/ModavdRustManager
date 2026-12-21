@@ -1,0 +1,156 @@
+name: First Windows beta prerelease
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-v0.1.0-beta.1
+  cancel-in-progress: false
+
+jobs:
+  windows-beta:
+    # The bootstrap is intentionally bound to this repository, branch, and
+    # one exact commit message. Dispatch can retry the marked commit on main.
+    if: >-
+      github.repository == 'luo-luo-o/ModavdRustManager' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' &&
+          github.event.head_commit.message == 'Prepare Windows beta prerelease v0.1.0-beta.1'))
+    permissions:
+      contents: write
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-pc-windows-msvc
+      RELEASE_TAG: v0.1.0-beta.1
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify source, then create or verify the first beta tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA) { throw 'Wrong release checkout' }
+          $message = (git show -s --format=%B HEAD) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $message.TrimEnd("`n") -cne "Prepare Windows beta prerelease $env:RELEASE_TAG") {
+            throw 'Only the explicitly marked first beta commit can be published'
+          }
+          $json = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $meta = ($json -join "`n") | ConvertFrom-Json
+          $app = @($meta.packages | Where-Object name -eq 'modavd-rust-manager')
+          if ($app.Count -ne 1 -or "v$($app[0].version)" -cne $env:RELEASE_TAG) {
+            throw 'Cargo version does not match the prerelease tag'
+          }
+
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $ref = "refs/tags/$env:RELEASE_TAG"
+          $json = gh api "$repo/git/matching-refs/tags/$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tag = @(($json -join "`n") | ConvertFrom-Json | Where-Object ref -CEQ $ref)
+          $releaseTags = gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($releaseTags -ccontains $env:RELEASE_TAG) {
+            if ($tag.Count -ne 1 -or $tag[0].object.type -cne 'commit' -or $tag[0].object.sha -cne $sha) {
+              throw 'Existing release is not attached to the expected tag; nothing changed'
+            }
+            'publish=false' >> $env:GITHUB_OUTPUT
+            "Release or draft already exists for $env:RELEASE_TAG; no files or tags changed." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+
+          if ($tag.Count -eq 0) {
+            $json = gh api --method POST "$repo/git/refs" -f "ref=$ref" -f "sha=$sha"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $tag = @(($json -join "`n") | ConvertFrom-Json)
+          }
+          if ($tag.Count -ne 1 -or $tag[0].ref -cne $ref -or
+              $tag[0].object.type -cne 'commit' -or $tag[0].object.sha -cne $sha) {
+            throw 'Existing beta tag does not point at this commit; refusing to move it'
+          }
+          'publish=true' >> $env:GITHUB_OUTPUT
+          "Verified tag $env:RELEASE_TAG -> $sha before compiling." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Prepare Rust and check formatting
+        if: steps.tag.outputs.publish == 'true'
+        run: |
+          rustup component add rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --all -- --check
+
+      - name: Test the locked source
+        if: steps.tag.outputs.publish == 'true'
+        run: cargo test --locked --workspace --all-targets --target $env:TARGET
+
+      - name: Build the Windows executable
+        if: steps.tag.outputs.publish == 'true'
+        run: cargo build --release --locked --target $env:TARGET --bin modavd-rust-manager
+
+      - name: Package the ZIP and its SHA-256
+        if: steps.tag.outputs.publish == 'true'
+        id: package
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'modavd-release-payload'
+          $payload = & ./.github/scripts/Stage-WindowsPayload.ps1 -Destination $dest -Target $env:TARGET
+          if ("v$($payload.Version)" -cne $env:RELEASE_TAG) { throw 'Package version does not match the tag' }
+          $asset = "modavd-rust-manager-$env:RELEASE_TAG-windows-x64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          Compress-Archive -Path (Join-Path $dest '*') -DestinationPath $zip -CompressionLevel Optimal
+          $checksum = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
+          $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $asset" | Set-Content -LiteralPath $checksum -Encoding ascii
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "checksum=$checksum" >> $env:GITHUB_OUTPUT
+          "$asset SHA-256: $digest" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Publish the single prerelease (never overwrite)
+        if: steps.tag.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BETA_ZIP: ${{ steps.package.outputs.zip }}
+          BETA_CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $json = gh api "$repo/git/ref/tags/$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ref = ($json -join "`n") | ConvertFrom-Json
+          if ($ref.ref -cne "refs/tags/$env:RELEASE_TAG" -or
+              $ref.object.type -cne 'commit' -or $ref.object.sha -cne $env:GITHUB_SHA) {
+            throw 'The prerelease tag no longer points at the tested commit'
+          }
+          $releaseTags = gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($releaseTags -ccontains $env:RELEASE_TAG) {
+            throw 'A release or draft with this tag already exists; refusing to replace it'
+          }
+          $notes = Join-Path $env:RUNNER_TEMP 'modavd-beta-release-notes.md'
+          @'
+          First Windows x64 portable beta of the independent Rust GUI for ModAVD.
+
+          - Download the Windows ZIP under **Assets**, verify it against the adjacent SHA256SUMS.txt, and extract it into a separate folder.
+          - Run modavd-rust-manager.exe --demo to explore without ModAVD, or connect an existing ModAVD installation with the protocol 2 CLI. The emulator and Android images are not bundled.
+          - Includes instance browsing, start/stop, create, rename, clone, and diagnostics. Use upstream's manager if you need to delete an instance.
+          - Built and unit-tested on a Windows runner. Real WHPX/Android boot and game compatibility were not exercised by this release workflow.
+          '@ | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release create $env:RELEASE_TAG $env:BETA_ZIP $env:BETA_CHECKSUM --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false --title "ModAVD Rust Manager $env:RELEASE_TAG" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "[Windows beta release](https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:RELEASE_TAG)" >> $env:GITHUB_STEP_SUMMARY

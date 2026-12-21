@@ -22,6 +22,11 @@ concurrency:
 
 jobs:
   windows-x64:
+    # The dedicated prerelease job runs the same tests after tagging this commit.
+    if: >-
+      !(github.repository == 'luo-luo-o/ModavdRustManager' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.event.head_commit.message == 'Prepare Windows beta prerelease v0.1.0-beta.1')
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -59,53 +64,12 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.upload_windows_zip
         id: package
         run: |
-          $ErrorActionPreference = 'Stop'
-          $metadataJson = cargo metadata --locked --format-version 1 --filter-platform $env:TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $meta = $metadataJson | ConvertFrom-Json
-          $app = @($meta.packages | Where-Object name -eq 'modavd-rust-manager')
-          if ($app.Count -ne 1) { throw 'Could not identify the application version' }
           $dest = Join-Path $env:RUNNER_TEMP 'modavd-rust-payload'
-          $notices = Join-Path $dest 'THIRD-PARTY'
-          New-Item -Type Directory -Force $notices | Out-Null
-          $binary = Join-Path $meta.target_directory "$env:TARGET/release/modavd-rust-manager.exe"
-          Copy-Item -LiteralPath $binary -Destination $dest
-          Copy-Item -LiteralPath README.md -Destination $dest
-          Get-ChildItem -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE)([.-].*)?$' } |
-            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest }
-          $rows = foreach ($p in $meta.packages | Where-Object { $_.source } | Sort-Object name, version) {
-            $dir = Split-Path -Parent $p.manifest_path
-            $key = "$($p.name)-$($p.version)"
-            # Preserve bundled font and other nested notices as well as root licenses.
-            $files = @(Get-ChildItem -LiteralPath $dir -File -Recurse | Where-Object {
-              $_.Name -match '(?i)(licen[cs]e|copyright|(^|[-_.])(copying|notice|ofl|ufl)([-_.]|$))' -and
-              $_.Extension -notin @('.rs','.c','.h','.ttf','.otf','.json','.png')
-            })
-            if ($p.name -eq 'epaint_default_fonts') {
-              # The Hack font license is named Hack-Regular.txt; preserve all four notices.
-              $files += Get-ChildItem -LiteralPath (Join-Path $dir 'fonts') -Filter '*.txt' -File
-            }
-            if ($p.license_file) {
-              $explicit = Join-Path $dir $p.license_file
-              if (Test-Path -LiteralPath $explicit -PathType Leaf) { $files += Get-Item -LiteralPath $explicit }
-            }
-            foreach ($item in $files | Sort-Object FullName -Unique) {
-              $rel = [IO.Path]::GetRelativePath($dir, $item.FullName)
-              if ($rel.StartsWith('..') -or [IO.Path]::IsPathRooted($rel)) { continue }
-              $out = Join-Path $notices "$key/$rel"
-              New-Item -Type Directory -Force (Split-Path -Parent $out) | Out-Null
-              Copy-Item -LiteralPath $item.FullName -Destination $out
-            }
-            "$key`t$($p.license)`t$($p.repository)"
-          }
-          $rows | Set-Content -LiteralPath (Join-Path $notices 'DEPENDENCIES.tsv') -Encoding utf8
-          $exe = Join-Path $dest 'modavd-rust-manager.exe'
-          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$digest  modavd-rust-manager.exe" | Set-Content -LiteralPath (Join-Path $dest 'SHA256SUMS.txt') -Encoding ascii
+          $payload = & ./.github/scripts/Stage-WindowsPayload.ps1 -Destination $dest -Target $env:TARGET
           $short = $env:GITHUB_SHA.Substring(0,8)
-          "name=modavd-rust-manager-$($app[0].version)-windows-x64-$short" >> $env:GITHUB_OUTPUT
+          "name=modavd-rust-manager-$($payload.Version)-windows-x64-$short" >> $env:GITHUB_OUTPUT
           "path=$dest" >> $env:GITHUB_OUTPUT
-          "Windows x64 executable SHA-256: ``$digest``" >> $env:GITHUB_STEP_SUMMARY
+          "Windows x64 executable SHA-256: $($payload.ExecutableSha256)" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload portable ZIP
         if: github.event_name == 'workflow_dispatch' && inputs.upload_windows_zip

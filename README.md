@@ -2,6 +2,16 @@
 
 一个管理本机 ModAVD 实例的 Windows x64 桌面前端。左侧连接安装目录，中间查看实例，选中一项即可启动、停止或管理它。界面用 Rust 和 egui 编写；实际操作由你已安装的官方 CLI 执行。**不含模拟器、Android 镜像或官方管理器，不会替换它们。**
 
+## 下载 Windows 测试版
+
+到 [v0.1.0-beta.1 预发行页](https://github.com/luo-luo-o/ModavdRustManager/releases/tag/v0.1.0-beta.1)，在 **Assets** 里下载 `modavd-rust-manager-v0.1.0-beta.1-windows-x64.zip` 和旁边的 `SHA256SUMS.txt`，不要下载自动生成的 **Source code** 当运行包。在 PowerShell 验证 ZIP 的 SHA-256，确认与清单一致后解压：
+
+```powershell
+Get-FileHash .\modavd-rust-manager-v0.1.0-beta.1-windows-x64.zip -Algorithm SHA256
+```
+
+这是测试版，不是稳定版，普通更新无需发布。原生 Windows 构建和单测不代表真实 WHPX / Android 启动或游戏兼容性已经验收。
+
 ## 第一次打开
 
 1. **只想看看界面？** 解压 GUI 包，在解压目录打开 PowerShell，运行下面这条。此模式使用示例数据，不调用 CLI，也不能修改实例。
@@ -61,4 +71,4 @@ cargo build --locked --release
 
 ## 项目边界
 
-这是独立的第三方 GUI，不是 ModAVD 官方发布，也未使用上游 Logo。与官方 CLI 的边界是进程参数、JSON 标准输出与诊断标准错误；不直接读写实例的内部配置文件。GUI 主要依赖 [egui/eframe](https://github.com/emilk/egui) 和 [rfd](https://github.com/PolyMeilex/rfd)；锁定版本见 `Cargo.lock`，CI 包的 `THIRD-PARTY\` 含依赖声明和随 crate 提供的许可文件。[官方管理器](https://github.com/ModAVD/ModAVDManager)和[模拟器](https://github.com/ModAVD/ModAVD)的源码、许可与发布渠道独立。
+这是独立的第三方 GUI，不是 ModAVD 官方发布，也未使用上游 Logo。与官方 CLI 的边界是进程参数、JSON 标准输出与诊断标准错误；不直接读写实例的内部配置文件。GUI 主要依赖 [egui/eframe](https://github.com/emilk/egui) 和 [rfd](https://github.com/PolyMeilex/rfd)；锁定版本见 `Cargo.lock`，Windows 包的 `THIRD-PARTY\` 含依赖声明和随 crate 提供的许可文件。[官方管理器](https://github.com/ModAVD/ModAVDManager)和[模拟器](https://github.com/ModAVD/ModAVD)的源码、许可与发布渠道独立。
