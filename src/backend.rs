@@ -91,9 +91,26 @@ fn trusted_filename(path: &Path) -> bool {
                 .and_then(OsStr::to_str)
                 .is_some_and(|v| v.eq_ignore_ascii_case("tools"))
     }
-    #[cfg(not(windows))]
+    // APFS is usually case-insensitive: ModAVD.app/Contents/MacOS/ModAVD
+    // is the graphical launcher, not a CLI. Both official macOS archives
+    // place the actual command in tools/modavd.
+    #[cfg(target_os = "macos")]
+    {
+        file == CLI_FILE && path.parent().and_then(Path::file_name) == Some(OsStr::new("tools"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         file == CLI_FILE
+    }
+}
+
+fn cli_hint() -> &'static str {
+    if cfg!(windows) {
+        "选择 tools\\modavd.exe，而非顶层 ModAVD.exe。"
+    } else if cfg!(target_os = "macos") {
+        "选择官方安装或组件目录内的 tools/modavd，而非 ModAVD.app。"
+    } else {
+        "选择安装目录内的 tools/modavd，或独立组件中的 modavd（不是 modavd-gui）。"
     }
 }
 
@@ -106,16 +123,17 @@ impl Cli {
         }
         if path.is_dir() {
             let tools = path.join("tools").join(CLI_FILE);
-            #[cfg(not(windows))]
-            if !tools.is_file() {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            if !tools.is_file() && path.join(CLI_FILE).is_file() {
                 return Self::with_root(&path.join(CLI_FILE), &path);
             }
             return Self::with_root(&tools, &path);
         }
         if !trusted_filename(&path) || !path.is_file() {
             return Err(format!(
-                "找不到官方管理 CLI：{}。请选择包含 tools/modavd 的完整安装目录。",
-                path.display()
+                "找不到官方管理 CLI：{}。{}",
+                path.display(),
+                cli_hint()
             ));
         }
         let parent = path.parent().ok_or("CLI 所在目录不存在")?;
@@ -144,9 +162,23 @@ impl Cli {
         }
         if !executable.is_absolute() || !trusted_filename(executable) || !executable.is_file() {
             return Err(format!(
-                "找不到官方 CLI：{}。Windows 请选 tools\\modavd.exe，不是顶层 ModAVD.exe。",
-                executable.display()
+                "找不到官方 CLI：{}。{}",
+                executable.display(),
+                cli_hint()
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(executable)
+                .map_err(|err| err.to_string())?
+                .permissions();
+            if mode.mode() & 0o111 == 0 {
+                return Err(format!(
+                    "官方 CLI 没有可执行权限：{}。请保留原权限重新解压可信的官方组件。",
+                    executable.display()
+                ));
+            }
         }
         Ok(Self {
             executable: executable.to_owned(),
@@ -161,12 +193,14 @@ impl Cli {
         if let Some(root) = std::env::var_os("MODAVD_ROOT").filter(|v| !v.is_empty()) {
             return Self::new(root.into());
         }
-        // Portable placement: alongside the complete installation, not an
-        // arbitrary executable from the current working directory.
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(root) = exe.parent().filter(|dir| root_marker(dir)) {
-                return Self::new(root.to_owned());
-            }
+        // Keep the established Windows portable package behavior. A newly
+        // downloaded Linux binary or macOS .app must not run an executable
+        // simply because it was put next to the GUI; require an explicit root.
+        #[cfg(windows)]
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(root) = exe.parent().filter(|dir| root_marker(dir))
+        {
+            return Self::new(root.to_owned());
         }
         Err("尚未连接 ModAVD。请选择已有安装的根目录，或配置 MODAVD_ROOT。".into())
     }
@@ -391,7 +425,16 @@ impl Operation<'_> {
                 None,
             ),
             Self::Stop(id) => (vec!["stop", index(id)?], None),
-            Self::Create(t) => (vec!["create", "--engine", "next"], title_arg(t, false)?),
+            // Keep the Windows UI's explicit Next choice. On other hosts the
+            // installed CLI owns engine availability/defaults (e.g. Mac Classic).
+            Self::Create(t) => (
+                if cfg!(windows) {
+                    vec!["create", "--engine", "next"]
+                } else {
+                    vec!["create"]
+                },
+                title_arg(t, false)?,
+            ),
             Self::Rename { id, title } => (vec!["set", index(id)?], title_arg(title, true)?),
             Self::Clone { id, title } => (vec!["clone", index(id)?], title_arg(title, false)?),
         };
@@ -902,7 +945,14 @@ mod tests {
         );
         assert_eq!(
             Operation::Create("").args().unwrap(),
-            ["create", "--engine", "next"].map(OsString::from)
+            if cfg!(windows) {
+                vec!["create", "--engine", "next"]
+            } else {
+                vec!["create"]
+            }
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
         );
         for bad in ["", "-1", "01", "1 --all", "+1", "all"] {
             assert!(Operation::Stop(bad).args().is_err());
@@ -1085,6 +1135,35 @@ fn main(){
         assert_eq!(cli.path(), executable);
         assert_eq!(cli.root(), root);
         assert_eq!(Cli::new(executable.clone()).unwrap().root(), root);
+        // Explicit paths may not select the upstream GUI, even on a
+        // case-insensitive macOS volume.
+        let graphical = root.join("ModAVD.app/Contents/MacOS/ModAVD");
+        std::fs::create_dir_all(graphical.parent().unwrap()).unwrap();
+        std::fs::copy(&executable, &graphical).unwrap();
+        assert!(Cli::new(graphical).is_err());
+        let standalone = tmp.0.join("Standalone 零");
+        let standalone_dir = if cfg!(target_os = "linux") {
+            standalone.clone()
+        } else {
+            standalone.join("tools")
+        };
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+        let separate_exe = standalone_dir.join(CLI_FILE);
+        std::fs::copy(&executable, &separate_exe).unwrap();
+        let separate = Cli::with_root(&separate_exe, &root).unwrap();
+        assert_eq!(separate.verify_protocol().unwrap(), "1.0.0");
+        assert!(Cli::with_root(&separate_exe, &standalone).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&separate_exe, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(
+                Cli::with_root(&separate_exe, &root)
+                    .unwrap_err()
+                    .contains("可执行权限")
+            );
+        }
         let args = || std::fs::read_to_string(root.join("last-argv.txt")).unwrap();
         assert_eq!(cli.list().unwrap()[0].name, "A B");
         assert!(cli.components().unwrap().is_empty());
@@ -1100,7 +1179,14 @@ fn main(){
         cli.rename("3", "M & \"Q Q\" | 猫").unwrap();
         assert_eq!(args(), "set\n3\n--title=M & \"Q Q\" | 猫");
         cli.create("").unwrap();
-        assert_eq!(args(), "create\n--engine\nnext");
+        assert_eq!(
+            args(),
+            if cfg!(windows) {
+                "create\n--engine\nnext"
+            } else {
+                "create"
+            }
+        );
         cli.clone_instance("3", "Twin").unwrap();
         assert_eq!(args(), "clone\n3\n--title=Twin");
         assert!(cli.diagnose().unwrap().contains("未就绪"));

@@ -1,81 +1,32 @@
-name: Windows desktop build
+name: Desktop CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dot/cross-platform-beta3]
   pull_request:
     branches: [main]
   workflow_dispatch:
     inputs:
-      upload_windows_zip:
-        description: "Upload a Windows x64 ZIP for one day (uses Actions artifact storage)"
+      upload_packages:
+        description: "Retain all six packages for one day (uses artifact storage)"
         type: boolean
-        required: false
         default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-desktop-${{ github.workflow }}-${{ github.ref }}
+  group: desktop-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  windows-x64:
-    # The dedicated prerelease job runs the same tests after tagging this commit.
+  native:
+    # The exact marked main commit goes through this same matrix in release-beta.yml.
     if: >-
       !(github.repository == 'luo-luo-o/ModavdRustManager' &&
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      github.event.head_commit.message == 'Prepare Windows beta prerelease v0.1.0-beta.2')
-    runs-on: windows-2022
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
-      TARGET: x86_64-pc-windows-msvc
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Prepare Rust toolchain
-        run: |
-          rustup show active-toolchain
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup component add rustfmt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup target add $env:TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustc --version --verbose
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run tests (no emulator required)
-        run: cargo test --locked --workspace --all-targets --target $env:TARGET
-
-      - name: Build the Windows executable
-        run: cargo build --release --locked --target $env:TARGET --bin modavd-rust-manager
-
-      - name: Stage portable download and dependency notices
-        if: github.event_name == 'workflow_dispatch' && inputs.upload_windows_zip
-        id: package
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP 'modavd-rust-payload'
-          $payload = & ./.github/scripts/Stage-WindowsPayload.ps1 -Destination $dest -Target $env:TARGET
-          $short = $env:GITHUB_SHA.Substring(0,8)
-          "name=modavd-rust-manager-$($payload.Version)-windows-x64-$short" >> $env:GITHUB_OUTPUT
-          "path=$dest" >> $env:GITHUB_OUTPUT
-          "Windows x64 executable SHA-256: $($payload.ExecutableSha256)" >> $env:GITHUB_STEP_SUMMARY
-
-      - name: Upload portable ZIP
-        if: github.event_name == 'workflow_dispatch' && inputs.upload_windows_zip
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.package.outputs.name }}
-          path: ${{ steps.package.outputs.path }}/
-          if-no-files-found: error
-          retention-days: 1
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        github.event.head_commit.message == 'Prepare cross-platform prerelease v0.1.0-beta.3')
+    uses: ./.github/workflows/native-packages.yml
+    with:
+      package_version: ci
+      retain_packages: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_packages }}

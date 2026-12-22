@@ -263,14 +263,28 @@ fn args() -> Result<Options, String> {
     Ok(o)
 }
 fn configure(ctx: &egui::Context) -> bool {
-    let windows = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:/Windows"));
+    #[cfg(windows)]
+    let files = {
+        let windows = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        [
+            windows.join("Fonts/msyh.ttc"),
+            windows.join("Fonts/simsun.ttc"),
+        ]
+    };
+    #[cfg(target_os = "macos")]
     let files = [
-        windows.join("Fonts/msyh.ttc"),
-        windows.join("Fonts/simsun.ttc"),
-        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+    ];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let files = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-sans-cjk-ttc-fonts/NotoSansCJK-Regular.ttc",
     ];
     for file in files {
         if let Ok(bytes) = std::fs::read(file) {
@@ -335,8 +349,19 @@ enum Event {
     Storage(Result<StorageReport, String>),
     Refreshed(RowsResult),
     Mutated(Result<String, String>, RowsResult),
-    Picked(Option<PathBuf>),
+    Picked(ConnectionField, Option<PathBuf>),
 }
+#[derive(Clone, Copy)]
+enum ConnectionField {
+    Root,
+    Cli,
+}
+
+fn connection_path(input: &str) -> Option<PathBuf> {
+    let input = input.trim();
+    (!input.is_empty()).then(|| PathBuf::from(input))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Instances,
@@ -429,6 +454,7 @@ struct App {
     components: Option<Result<Vec<ComponentRow>, String>>,
     storage: Option<Result<StorageReport, String>>,
     path_input: String,
+    cli_input: String,
     picking: bool,
     dialog: Option<Dialog>,
     updated: Option<Instant>,
@@ -487,7 +513,11 @@ impl App {
             path_input: o
                 .path
                 .as_ref()
-                .or(o.executable.as_ref())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            cli_input: o
+                .executable
+                .as_ref()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             picking: false,
@@ -618,7 +648,7 @@ impl App {
         self.error = Some(reason.clone());
         self.log(reason, true);
     }
-    fn picked(&mut self, ctx: &egui::Context) {
+    fn picked(&mut self, ctx: &egui::Context, field: ConnectionField) {
         if self.picking {
             return;
         }
@@ -626,8 +656,12 @@ impl App {
         let tx = self.tx.clone();
         let cx = ctx.clone();
         thread::spawn(move || {
-            let p = rfd::FileDialog::new().pick_folder();
-            let _ = tx.send(Event::Picked(p));
+            let dialog = rfd::FileDialog::new();
+            let p = match field {
+                ConnectionField::Root => dialog.pick_folder(),
+                ConnectionField::Cli => dialog.pick_file(),
+            };
+            let _ = tx.send(Event::Picked(field, p));
             cx.request_repaint();
         });
     }
@@ -655,10 +689,14 @@ impl App {
                     }
                     self.storage = Some(result);
                 }
-                Event::Picked(p) => {
+                Event::Picked(field, p) => {
                     self.picking = false;
                     if let Some(p) = p {
-                        self.path_input = p.to_string_lossy().into_owned();
+                        let target = match field {
+                            ConnectionField::Root => &mut self.path_input,
+                            ConnectionField::Cli => &mut self.cli_input,
+                        };
+                        *target = p.to_string_lossy().into_owned();
                     }
                 }
                 Event::Connected(result) => {
@@ -755,17 +793,53 @@ impl App {
         if self.open_connection {
             let mut accept = false;
             let mut close = false;
-            let result=egui::Modal::new(egui::Id::new("connection")).show(ctx,|ui|{
-                ui.set_width(435.);eyebrow(ui,"MODAVD   /   CLI");ui.heading(l.t("Connect an installation","连接安装目录"));note(ui,l.t("Choose your trusted, installed ModAVD package root containing tools/modavd.exe, or enter the official CLI path. Nothing is downloaded.","选择本机可信的 ModAVD 安装根目录（内含 tools/modavd.exe），或输入官方 CLI 的路径。不会下载任何文件。"));
-                ui.add(egui::TextEdit::singleline(&mut self.path_input).desired_width(f32::INFINITY).hint_text(l.t("Installation folder or CLI file","安装目录或 CLI 文件")));
-                if ui.add_enabled(!self.picking,Button::new(l.t("Browse folder…","浏览目录…"))).clicked(){self.picked(ctx);}
-                if let Some(cli)=self.cli.as_ref(){subline(ui,"CLI",&cli.path().display().to_string());}
-                ui.separator();ui.horizontal(|ui|{if action(ui,l.t("Connect","连接"),!self.picking&&self.job.is_none()&&!self.path_input.trim().is_empty(),true).clicked(){accept=true;}
-                    if action(ui,l.t("Cancel","取消"),!self.picking,false).clicked(){close=true;}});
+            let result = egui::Modal::new(egui::Id::new("connection")).show(ctx, |ui| {
+                ui.set_width(435.);
+                eyebrow(ui, "MODAVD   /   CLI");
+                ui.heading(l.t("Connect an installation", "连接安装目录"));
+                note(ui, l.t(
+                    "Choose the existing ModAVD root containing sdk/ or mas-avd.json. Nothing is downloaded.",
+                    "选择已有的 ModAVD 安装根目录（内含 sdk/ 或 mas-avd.json）。不会下载任何文件。",
+                ));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.picking, Button::new(l.t("Browse folder…", "浏览目录…"))).clicked() {
+                        self.picked(ctx, ConnectionField::Root);
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.path_input).desired_width(f32::INFINITY)
+                        .hint_text(l.t("Installation root", "安装根目录")));
+                });
+                ui.add_space(8.);
+                note(ui, l.t(
+                    "If the official CLI is installed separately, select its executable as well. Leave this empty to use the CLI in the installation.",
+                    "只有在官方 CLI 独立安装时才需要选择其可执行文件。留空则使用安装目录中的 CLI。",
+                ));
+                let cli_hint = if cfg!(windows) { "tools/modavd.exe" }
+                    else if cfg!(target_os = "macos") { "tools/modavd" }
+                    else { "modavd" };
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.picking, Button::new(l.t("Browse CLI…", "浏览 CLI…"))).clicked() {
+                        self.picked(ctx, ConnectionField::Cli);
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.cli_input).desired_width(f32::INFINITY).hint_text(cli_hint));
+                });
+                if let Some(cli) = self.cli.as_ref() {
+                    subline(ui, "CLI", &cli.path().display().to_string());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let ready = !self.picking && self.job.is_none()
+                        && (!self.path_input.trim().is_empty() || !self.cli_input.trim().is_empty());
+                    if action(ui, l.t("Connect", "连接"), ready, true).clicked() { accept = true; }
+                    if action(ui, l.t("Cancel", "取消"), !self.picking, false).clicked() { close = true; }
+                });
             });
             if accept {
                 self.open_connection = false;
-                self.connect(ctx, Some(PathBuf::from(self.path_input.trim())), None);
+                self.connect(
+                    ctx,
+                    connection_path(&self.path_input),
+                    connection_path(&self.cli_input),
+                );
             } else if !self.picking && (close || result.should_close()) {
                 self.open_connection = false;
             }

@@ -1,0 +1,98 @@
+name: Native desktop packages
+
+on:
+  workflow_call:
+    inputs:
+      package_version:
+        description: "Package label: ci, ci-<SHA> or v<crate-version>"
+        default: ci
+        required: false
+        type: string
+      retain_packages:
+        description: "Transfer packages to a release job or explicit manual download"
+        default: false
+        required: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: windows-x64, runner: windows-2022, target: x86_64-pc-windows-msvc, ext: .exe }
+          - { label: windows-arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, ext: .exe }
+          - { label: macos-x64, runner: macos-15-intel, target: x86_64-apple-darwin, ext: '' }
+          - { label: macos-arm64, runner: macos-15, target: aarch64-apple-darwin, ext: '' }
+          - { label: linux-x64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: '' }
+          - { label: linux-arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: '' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN: target/${{ matrix.target }}/release/modavd-rust-manager${{ matrix.ext }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install native dependencies and headless display servers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libudev-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl-mesa0 libgl1-mesa-dri xvfb xauth x11-utils weston dbus-x11
+
+      - name: Install and verify native Rust toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+          rustc -vV
+          actual="$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
+          test "$actual" = "$TARGET"
+
+      - name: Format and test locked source
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --workspace --all-targets --target "$TARGET"
+
+      - name: Compile the release executable
+        run: cargo build --release --locked --target "$TARGET" --bin modavd-rust-manager
+
+      - name: Launch the native Linux GUI on X11 and Wayland
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/smoke-linux-display.sh "$BIN" x11
+          bash scripts/smoke-linux-display.sh "$BIN" wayland
+
+      - name: Test packager and assemble the platform package
+        env:
+          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: |
+          "$PYTHON" -m unittest discover -s scripts -p 'test_*.py'
+          "$PYTHON" scripts/package.py --target "$TARGET" --binary "$BIN" --version "$PACKAGE_VERSION" --output-dir dist
+          ls -lh dist
+
+      - name: Retain portable package for one day
+        if: inputs.retain_packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.label }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
