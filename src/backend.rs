@@ -1100,7 +1100,12 @@ mod tests {
 use std::{env,fs,process};
 fn main(){
     let args:Vec<String>=env::args().skip(1).collect();
-    assert_eq!(args[0],"--root"); assert_eq!(std::path::Path::new(&args[1]),env::current_dir().unwrap());
+    assert_eq!(args[0], "--root");
+    let root = std::path::Path::new(&args[1]);
+    assert!(root.is_absolute());
+    // macOS may expose the selected path as /var/... while getcwd
+    // returns /private/var/.... Compare directory identity, not spelling.
+    assert_eq!(root.canonicalize().unwrap(), env::current_dir().unwrap().canonicalize().unwrap());
     assert_eq!(args[2],"--json");
     fs::write("last-argv.txt",args[3..].join("\n")).unwrap();
     eprintln!("diagnostics on stderr");
